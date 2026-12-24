@@ -234,6 +234,7 @@ public sealed partial class MainActivity
         actions.AddView(refresh, _ui.Wrap(6));
         actions.AddView(delete, _ui.Wrap(0));
         card.AddView(actions, _ui.FillWidth(0, 8));
+        AddSharingControls(card, host);
 
         card.AddView(_ui.Label("团队概览（只读）", 12.5f, _ui.Colors.Ink, TypefaceStyle.Bold), _ui.FillWidth(0, 4));
         card.AddView(_ui.Label(FormatRemoteTeams(host.Overview), 12.5f, _ui.Colors.Muted), _ui.FillWidth(0, 8));
@@ -317,6 +318,7 @@ public sealed partial class MainActivity
                 button.Enabled = !_remoteHostsBusy;
                 button.Click += async (_, _) => await EnterRemoteSessionAsync(hostId, id);
                 card.AddView(button, _ui.FillWidth(0, 4));
+                if (Remote.CanPull(host)) AddPullButton(card, host, id, sessionName);
             }
             if (!anySession)
                 card.AddView(_ui.Label("（此项目暂无会话）", 12f, _ui.Colors.Muted), _ui.FillWidth(2, 4));
@@ -429,7 +431,7 @@ public sealed partial class MainActivity
         CloseRemoteAuxDialog();
         var builder = new AlertDialog.Builder(this)!;
         builder.SetTitle("删除宿主");
-        builder.SetMessage($"从本机删除「{RemoteClip(displayName, 40)}」的配对和令牌？不会删除宿主上的项目、会话或团队数据。");
+        builder.SetMessage($"从本机删除「{RemoteClip(displayName, 40)}」的配对、令牌和本机只读镜像？已分叉的本地对话和宿主上的数据都会保留。");
         builder.SetPositiveButton("删除", (_, _) => { _ = ForgetRemoteHostAsync(hostId); });
         builder.SetNegativeButton("取消", (_, _) => { });
         var dialog = builder.Create()!;

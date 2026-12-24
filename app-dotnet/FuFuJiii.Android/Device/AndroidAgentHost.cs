@@ -1,6 +1,7 @@
 using FuFuCode.Core.Backend;
 using FuFuJiii.Android.Storage;
 using FuFuJiii.Core.Agent;
+using FuFuJiii.Core.Remote;
 
 namespace FuFuJiii.Android.Device;
 
@@ -81,19 +82,27 @@ internal sealed class AndroidAgentHost(AndroidAppHost host)
         Changed?.Invoke();
     }
 
-    public async Task SelectAsync(string? sessionId, string? newProjectName = null)
+    public Task SelectAsync(string? sessionId, string? newProjectName = null) =>
+        SelectCoreAsync(sessionId, newProjectName, null, false, CancellationToken.None);
+
+    public Task ForkAsync(SessionMirror snapshot, bool trustConfirmed, CancellationToken ct) =>
+        SelectCoreAsync(null, "交接到手机", snapshot, trustConfirmed, ct);
+
+    private async Task SelectCoreAsync(string? sessionId, string? newProjectName, SessionMirror? mirror,
+        bool trustConfirmed, CancellationToken ct)
     {
-        await _changing.WaitAsync().ConfigureAwait(false);
+        await _changing.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             EnsureIdle();
-            var id = sessionId ?? Guid.NewGuid().ToString("N");
             var next = await Task.Run(() =>
             {
+                var id = mirror is not null ? host.SessionStore.ForkIntoNewProject(mirror, trustConfirmed, ct)
+                    : sessionId ?? Guid.NewGuid().ToString("N");
                 var project = sessionId is not null ? host.Projects.ForSession(id)
                     : newProjectName is not null ? SessionProjects.Create(newProjectName)
                     : Project ?? host.Projects.Default;
-                var path = sessionId is null ? host.SessionStore.CreateLog(id) : host.SessionStore.GetLogPath(id);
+                var path = sessionId is null && mirror is null ? host.SessionStore.CreateLog(id) : host.SessionStore.GetLogPath(id);
                 if (!File.Exists(path)) throw new FileNotFoundException("未找到所选会话的日志。", path);
                 var sandbox = new ManagerSandboxPort(host.SandboxManager, Guid.ParseExact(id, "N").ToString("D"), project.Id);
                 var coding = new ProjectCodingSession(host.GetWorkspace(sandbox), sandbox, Approvals.ConfirmAsync);
@@ -103,10 +112,35 @@ internal sealed class AndroidAgentHost(AndroidAppHost host)
                 return new Selection(session, project, sandbox, coding);
             }).ConfigureAwait(false);
             _selected = next;
+            host.Remote.ReleaseInactiveShares();
             Turn.ClearNotice();
             Notice = next.Session.RecoveryNotice;
         }
         finally { _changing.Release(); Changed?.Invoke(); }
+    }
+
+    public PhoneSessionPeer Share(string expectedId, PhoneShareOptions options)
+    {
+        var selected = _selected;
+        if (selected is null || selected.Session.SessionId != expectedId || !Ready)
+            throw new InvalidOperationException("本机会话已变更，请重新选择。");
+        return new PhoneSessionPeer(host.LocalHostId, options, selected.Session, selected.Project,
+            host.SessionStore, host.DeviceStatus, () => ReferenceEquals(selected, _selected), () => Turn.Running,
+            async (text, ct) =>
+            {
+                await _changing.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (!ReferenceEquals(selected, _selected)) throw new UnauthorizedAccessException();
+                    if (text is null) { Turn.Stop(); return; }
+                    EnsureIdle();
+                    Notice = null;
+                    // Acknowledgement means accepted. The foreground service owns the turn after this point.
+                    _ = Turn.RunAsync(selected.Session, text);
+                }
+                finally { _changing.Release(); Changed?.Invoke(); }
+            });
     }
 
     public async Task SendAsync(string input)

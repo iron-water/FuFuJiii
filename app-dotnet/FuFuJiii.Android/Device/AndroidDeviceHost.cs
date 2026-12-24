@@ -252,6 +252,21 @@ internal sealed class AndroidAppHost
     public AndroidAgentHost Agent { get; }
     internal global::FuFuJiii.Core.Remote.RemoteHostController Remote { get; }
     public ReminderStore Reminders { get; }
+    public string LocalHostId
+    {
+        get
+        {
+            lock (InitGate)
+            {
+                using var prefs = _appContext.GetSharedPreferences("phone-host", FileCreationMode.Private)!;
+                var existing = prefs.GetString("id", null);
+                if (Guid.TryParseExact(existing, "N", out var id) && id != Guid.Empty) return existing!;
+                var created = Guid.NewGuid().ToString("N");
+                if (prefs.Edit()?.PutString("id", created)?.Commit() != true) throw new IOException("无法保存手机宿主标识。");
+                return created;
+            }
+        }
+    }
 
     private readonly Context _appContext;
     private readonly string _filesRoot;
@@ -293,7 +308,8 @@ internal sealed class AndroidAppHost
 
         Agent = new AndroidAgentHost(this);
         Remote = new(new global::FuFuJiii.Android.Remote.RemoteCredentialStore(appContext),
-            global::Android.OS.SystemClock.ElapsedRealtime);
+            global::Android.OS.SystemClock.ElapsedRealtime,
+            new FuFuCode.Core.Backend.SessionMirrorStore(Path.Combine(filesDir, "remote-mirrors")));
     }
 
     public static AndroidAppHost Get(Context context)

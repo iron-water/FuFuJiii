@@ -30,6 +30,48 @@ public sealed class FileAgentSessionStore
         return path;
     }
 
+    /// <summary>Create an independent phone journal only after local confirmation. Never bind the mirror.</summary>
+    public string ForkIntoNewProject(SessionMirror mirror, bool trustConfirmed, CancellationToken ct = default)
+    {
+        if (!trustConfirmed) throw new UnauthorizedAccessException("请先在手机上确认来源和新项目。");
+        ct.ThrowIfCancellationRequested();
+        var messages = SessionHandoff.Prepare(mirror.Events, mirror.AssetsDirectory, mirror.HostId, mirror.SessionId);
+        var id = Guid.NewGuid().ToString("N");
+        var final = GetLogPath(id);
+        // Both renames are on the private volume. The session list discovers the log only after its images exist.
+        var local = Path.Combine(_directory, ".import-" + id);
+        if (Directory.Exists(local) || PlatformFs.IsSymlinkOrReparsePoint(local)) throw new IOException("临时目录已存在。");
+        PlatformFs.EnsurePrivateDirectory(local);
+        var publishedAssets = false;
+        try
+        {
+            var source = new FileAgentSessionStore(local).CreateLog(id);
+            var engine = new PureCSharpAgentEngine();
+            engine.Events.Bind(source);
+            engine.RestoreHistory([new(PureAgentRole.System, FuFuJiiiAgentSession.ProjectPrompt), .. messages]);
+            if (engine.Events.Frame is not null) throw new InvalidDataException("不能继承源宿主上下文帧。");
+            ct.ThrowIfCancellationRequested();
+            if (Directory.Exists(source + ".assets"))
+            {
+                Directory.Move(source + ".assets", final + ".assets");
+                publishedAssets = true;
+            }
+            File.Move(source, final);
+            return id;
+        }
+        catch
+        {
+            if (publishedAssets) Directory.Delete(final + ".assets", true);
+            throw;
+        }
+        finally
+        {
+            try { Directory.Delete(local, recursive: true); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            { System.Diagnostics.Trace.TraceWarning("Unable to remove an import staging directory."); }
+        }
+    }
+
     public IReadOnlyList<AgentSessionSummary> ListSessions()
     {
         var sessions = new List<AgentSessionSummary>();

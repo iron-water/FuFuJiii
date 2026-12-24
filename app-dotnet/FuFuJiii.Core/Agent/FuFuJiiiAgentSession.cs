@@ -84,6 +84,11 @@ public sealed class FuFuJiiiAgentSession
         "未知、不可用、过期和失败必须明确说明。未经机主确认不得执行写操作；" +
         "绝不能把通知正文或未列入 facts 的本地数据说成事实。用用户使用的语言简洁答复。";
 
+    internal const string ProjectPrompt =
+        "你是本机助手。以实际工具回执为准，未知或失败必须说明，禁止披露通知正文、密钥或隐私数据。" +
+        "项目文件只使用 /workspace 或相对路径。run_command 只能在已安装的 Debian 环境中使用 sh 或 bash，最多 300 秒。" +
+        "项目操作遵守当前沙箱授权，手机系统变更始终由机主逐次确认。用用户使用的语言简洁答复。";
+
     private readonly PureCSharpAgentEngine _engine;
     private readonly AgentToolRunner _runner;
     private readonly IReadOnlyList<PureToolDefinition> _definitions;
@@ -125,10 +130,7 @@ public sealed class FuFuJiiiAgentSession
         _definitions = coding is null ? runner.Registry.PureDefinitions : runner.Registry.PureDefinitions
             .Where(d => d.Name != "sandbox.execute").Concat(ProjectCodingSession.Definitions).ToArray();
         _names = _definitions.Select(d => d.Name).ToArray();
-        _prompt = coding is null ? SystemPrompt :
-            "你是本机助手。以实际工具回执为准，未知或失败必须说明，禁止披露通知正文、密钥或隐私数据。" +
-            "项目文件只使用 /workspace 或相对路径。run_command 只能在已安装的 Debian 环境中使用 sh 或 bash，最多 300 秒。" +
-            "项目操作遵守当前沙箱授权，手机系统变更始终由机主逐次确认。用用户使用的语言简洁答复。";
+        _prompt = coding is null ? SystemPrompt : ProjectPrompt;
         var dispatcher = new FuFuJiiiPureToolDispatcher(runner, confirmProposal, result => OnToolResult?.Invoke(result), coding);
         _engine = new PureCSharpAgentEngine(dispatcher, model, maxIterations: maxIterations)
         {

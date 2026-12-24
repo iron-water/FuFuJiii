@@ -177,7 +177,9 @@ public sealed partial class MainActivity
             {
                 if (msg.ToolCalls is not null)
                     foreach (var call in msg.ToolCalls) tools[call.Id] = call.Name;
-                if (msg.Role == PureAgentRole.User) AddUserBubble(msg.Content);
+                if (msg.Role == PureAgentRole.User && msg.Origin == PureAgentMessage.OriginKernelNote)
+                    _messages.AddView(_ui.Label(msg.Content, 12.5f, _ui.Colors.Muted), _ui.FillWidth(0, 10));
+                else if (msg.Role == PureAgentRole.User) AddUserBubble(msg.Content);
                 else if (msg.Role == PureAgentRole.Assistant)
                 {
                     if (!string.IsNullOrWhiteSpace(msg.ReasoningContent)) AddThinking(msg.ReasoningContent);

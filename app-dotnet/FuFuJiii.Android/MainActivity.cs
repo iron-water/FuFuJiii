@@ -210,7 +210,6 @@ public sealed partial class MainActivity : Activity
         Agent.Turn.Changed -= QueueRender;
         Agent.Approvals.Changed -= QueueRender;
         Remote.Changed -= QueueRender;
-        _workspace?.Detach();
         DismissRemoteDialog();
         DismissApproval();
         Agent.ViewVisible(false);
@@ -220,6 +219,7 @@ public sealed partial class MainActivity : Activity
     protected override void OnDestroy()
     {
         _destroyed = true;
+        _workspace?.Detach();
         _activityLifetime.Cancel();
         _activityLifetime.Dispose();
         if (OperatingSystem.IsAndroidVersionAtLeast(33) && _settingsBackRegistered && _settingsBackCallback is not null)

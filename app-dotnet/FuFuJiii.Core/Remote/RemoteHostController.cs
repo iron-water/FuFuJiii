@@ -1,4 +1,5 @@
 using System.Text.Json;
+using FuFuCode.Core.Backend;
 
 namespace FuFuJiii.Core.Remote;
 
@@ -17,10 +18,14 @@ public sealed class RemoteTarget(string hostId, string sessionId)
 }
 
 public sealed record RemoteHostView(string HostId, string Label, string Endpoint, string Status,
-    bool Online, JsonElement? Workspace, JsonElement? Overview);
+    bool Online, JsonElement? Workspace, JsonElement? Overview)
+{
+    internal Guid Pairing { get; } = Guid.NewGuid();
+}
 
-/// <summary>Process-owned remote connections. Only credentials survive a restart, never commands or conversations.</summary>
-public sealed class RemoteHostController(IRemoteCredentialStore store, Func<long> elapsedMilliseconds) : IDisposable
+/// <summary>Process-owned connections. Only explicit read-only mirrors and credentials survive a restart.</summary>
+public sealed partial class RemoteHostController(IRemoteCredentialStore store, Func<long> elapsedMilliseconds,
+    SessionMirrorStore? mirrors = null) : IDisposable
 {
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(15);
     private const long GraceMs = 5 * 60 * 1000;
@@ -36,10 +41,12 @@ public sealed class RemoteHostController(IRemoteCredentialStore store, Func<long
     {
         public readonly RelayCredentials? Credentials = credentials;
         public readonly SemaphoreSlim Gate = new(1, 1);
+        public volatile CancellationTokenSource Transfers = new();
         public readonly CancellationTokenSource Lifetime = new();
         public volatile RemoteHostView View = new(id, label, credentials?.Endpoint ?? "",
             credentials is null ? "凭据不可用，请重新配对" : "正在连接", false, null, null);
         public volatile MobileRelayClient? Client;
+        public volatile PhoneSessionPeer? Peer;
         public bool Blocked = credentials is null;
         public long RetryDeadline;
         public int Failures;
@@ -142,10 +149,24 @@ public sealed class RemoteHostController(IRemoteCredentialStore store, Func<long
         try
         {
             var host = Find(hostId);
-            try { await Task.Run(() => store.Forget(hostId), _shutdown.Token).ConfigureAwait(false); }
-            catch (Exception) { throw new ActionError("无法移除配对信息，请重试。"); }
-            lock (_sync) _hosts.Remove(hostId);
-            Retire(host);
+            host.Peer?.Revoke();
+            // The mirror store invalidates in-flight pulls before deleting published data.
+            host.Transfers.Cancel();
+            try
+            {
+                await Task.Run(() =>
+                {
+                    mirrors?.ForgetHost(hostId);
+                    store.Forget(hostId);
+                }, _shutdown.Token).ConfigureAwait(false);
+                lock (_sync) _hosts.Remove(hostId);
+                Retire(host);
+            }
+            catch (Exception)
+            {
+                host.Transfers = new CancellationTokenSource();
+                throw new ActionError("无法移除配对信息，请重试。");
+            }
         }
         finally { _navigation.Release(); }
         Changed?.Invoke();
@@ -291,7 +312,7 @@ public sealed class RemoteHostController(IRemoteCredentialStore store, Func<long
                 old.Subscription = null;
                 old.Target = new RemoteTarget(host.View.HostId, old.Id);
             }
-            client = new MobileRelayClient();
+            client = new MobileRelayClient(host.Peer is { Active: true } grant ? grant : null);
             host.Client = client;
             client.Disconnected += () => _ = RunAsync(host, () => host.Client == client
                 ? DropLockedAsync(host, blocked: false) : Task.CompletedTask, background: true);
@@ -458,6 +479,7 @@ public sealed class RemoteHostController(IRemoteCredentialStore store, Func<long
         var client = host.Client;
         host.Client = null;
         host.Blocked |= blocked;
+        if (host.Blocked) host.Peer?.Revoke();
         if (_selected is { } selected && selected.Host == host)
         {
             // Never keep stale approvals. Reconnect obtains a fresh snapshot before subscribing.
@@ -508,6 +530,7 @@ public sealed class RemoteHostController(IRemoteCredentialStore store, Func<long
     private void Retire(Host host)
     {
         if (_selected?.Host == host) _selected = null;
+        host.Peer?.Revoke();
         host.Lifetime.Cancel();
         _ = CloseAsync(host);
     }

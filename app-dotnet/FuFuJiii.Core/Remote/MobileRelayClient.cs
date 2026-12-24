@@ -25,6 +25,9 @@ public sealed class MobileRelayClient : IAsyncDisposable
         ["session.events"] = "export", ["session.asset"] = "export",
     };
 
+    private static bool IsPeerMethod(string method) => method is "host.overview" or "workspace.list"
+        or "session.snapshot" or "session.send" or "session.stop" or "session.events" or "session.asset" or "tool.invoke";
+
     private sealed class Pending(string method)
     {
         public readonly string Method = method;
@@ -41,13 +44,23 @@ public sealed class MobileRelayClient : IAsyncDisposable
     private readonly object _gate = new();
     private readonly Dictionary<string, Pending> _pending = new(StringComparer.Ordinal);
     private HashSet<string>? _capabilities;
+    private readonly IMobilePeer? _peer;
+    private readonly Dictionary<string, CancellationTokenSource> _incoming = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _receivedIds = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _reverse = new(StringComparer.Ordinal);
+    private string? _phoneHostId;
+    private string? _deviceId;
     private bool _started, _closed;
     private Task _workers = Task.CompletedTask;
+
+    public MobileRelayClient() : this(null) { }
+    public MobileRelayClient(IMobilePeer? peer) => _peer = peer;
 
     public event Action<JsonElement>? EventReceived;
     public event Action? Disconnected;
     public bool IsConnected { get { lock (_gate) return _capabilities is not null; } }
     public bool Supports(string method) { lock (_gate) return _capabilities?.Contains(method) == true; }
+    public bool SupportsReverse(string method) { lock (_gate) return _capabilities is not null && _reverse.Contains(method); }
 
     private static SocketsHttpHandler CreateHandler() => new()
     {
@@ -119,7 +132,19 @@ public sealed class MobileRelayClient : IAsyncDisposable
 
             // 首帧在启动并发收发前独占连接，防止握手完成前分发事件或接受调用。
             var id = Guid.NewGuid().ToString("N");
-            var hello = Request(id, "hello", new { major = 1, minor = 0, capabilities = Methods.Keys });
+            var offered = _peer?.Capabilities.Where(IsPeerMethod).Distinct(StringComparer.Ordinal).ToArray() ?? [];
+            object helloArgs = new { major = 1, minor = 0, capabilities = Methods.Keys };
+            if (offered.Length > 0)
+            {
+                _phoneHostId = _peer!.HostId;
+                _deviceId = credentials.DeviceId;
+                if (string.IsNullOrWhiteSpace(_phoneHostId) || _phoneHostId.Length > 128 || _phoneHostId == credentials.HostId
+                    || _phoneHostId.Any(c => char.IsControl(c) || char.IsWhiteSpace(c) || c is '/' or '\\'))
+                    throw new InvalidDataException("无效的手机宿主标识。");
+                helloArgs = new { major = 1, minor = 0, capabilities = Methods.Keys,
+                    phoneHostId = _phoneHostId, reverseCapabilities = offered };
+            }
+            var hello = Request(id, "hello", helloArgs);
             await _socket.SendAsync(hello.AsMemory(), WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
             var envelope = await ReceiveAsync(ct).ConfigureAwait(false);
             if (Text(envelope, "type") != "result" || Text(envelope, "id") != id)
@@ -135,6 +160,15 @@ public sealed class MobileRelayClient : IAsyncDisposable
             var capabilities = Strings(result, "capabilities")
                 .Where(m => Methods.TryGetValue(m, out var scope) && scopes.Contains(scope))
                 .ToHashSet(StringComparer.Ordinal);
+            // 旧宿主省略这两个字段，始终保持仅正向。正向 scopes 不能授予手机入口权限。
+            if (result.TryGetProperty("phoneHostId", out _) || result.TryGetProperty("reverseCapabilities", out _))
+            {
+                if (_phoneHostId is null || Text(result, "phoneHostId") != _phoneHostId)
+                    throw new InvalidDataException("手机宿主身份不匹配。");
+                if (result.GetProperty("reverseCapabilities").GetArrayLength() > 128)
+                    throw new InvalidDataException("反向方法列表过长。");
+                _reverse.UnionWith(Strings(result, "reverseCapabilities").Intersect(offered, StringComparer.Ordinal));
+            }
             lock (_gate)
             {
                 ct.ThrowIfCancellationRequested();
@@ -238,11 +272,16 @@ public sealed class MobileRelayClient : IAsyncDisposable
                 if (id.Length > 128) throw new InvalidDataException("无效的移动请求标识。");
                 if (type == "request")
                 {
-                    if (!_outgoing.Writer.TryWrite(new(Encode(new { type = "error", id, error = "unsupported_method" }))))
-                        throw new IOException("移动发送队列已满。");
+                    ReceivePeerRequest(id, message);
                     continue;
                 }
-                if (type == "cancel") continue; // 尚未启用反向调用。
+                if (type == "cancel")
+                {
+                    CancellationTokenSource? source;
+                    lock (_gate) _incoming.TryGetValue(id, out source);
+                    if (source is not null) _ = CancelIncomingAsync(source);
+                    continue;
+                }
                 if (type is not ("result" or "error")) throw new InvalidDataException("未知的移动消息类型。");
                 var error = type == "error" ? Text(message, "error") : null;
                 var result = error is null ? message.GetProperty("result") : default;
@@ -269,6 +308,95 @@ public sealed class MobileRelayClient : IAsyncDisposable
             }
         }
         catch (Exception) { Close(disconnected: true); }
+    }
+
+    private void ReceivePeerRequest(string id, JsonElement message)
+    {
+        // 反向 ID 与正向待答表相互独立。仅在已验证身份的原连接上调用本机 peer。
+        var method = Text(message, "method");
+        if (_peer is null || !_reverse.Contains(method))
+        {
+            PeerError(id, "unsupported_method");
+            return;
+        }
+        if ((message.TryGetProperty("phoneHostId", out var phone) && phone.GetString() != _phoneHostId)
+            || (message.TryGetProperty("deviceId", out var device) && device.GetString() != _deviceId))
+        {
+            PeerError(id, "forbidden");
+            return;
+        }
+        if (!message.TryGetProperty("params", out var args) || args.ValueKind != JsonValueKind.Object
+            || args.EnumerateObject().Any(p => p.Name is "deviceId" or "phoneHostId" or "hostId" or "targetDeviceId" or "targetHostId"))
+        {
+            PeerError(id, "invalid_request");
+            return;
+        }
+        CancellationTokenSource source;
+        lock (_gate)
+        {
+            if (_closed) return;
+            // 同一连接内不重放已完成的副作用。达到有界去重容量后交由上层另建连接。
+            if (_receivedIds.Count >= 65536 || !_receivedIds.Add(id)) throw new InvalidDataException("无效的反向请求标识。");
+            if (_incoming.Count >= MaxInFlight)
+            {
+                PeerError(id, "busy");
+                return;
+            }
+            _incoming.Add(id, source = new CancellationTokenSource());
+        }
+        _ = DispatchPeerAsync(id, method, args, source);
+    }
+
+    private async Task DispatchPeerAsync(string id, string method, JsonElement args, CancellationTokenSource source)
+    {
+        // 让读循环始终能处理取消和并发的正向回包。
+        await Task.Yield();
+        try
+        {
+            string? error = null;
+            byte[]? reply = null;
+            try
+            {
+                var peer = _peer!;
+                if (peer.HostId != _phoneHostId || !peer.Capabilities.Contains(method, StringComparer.Ordinal))
+                    throw new UnauthorizedAccessException();
+                source.Token.ThrowIfCancellationRequested();
+                var result = await peer.InvokeAsync(method, args, source.Token).ConfigureAwait(false);
+                source.Token.ThrowIfCancellationRequested();
+                reply = Encode(new { type = "result", id, result });
+            }
+            catch (OperationCanceledException) { error = "cancelled"; }
+            catch (UnauthorizedAccessException) { error = "forbidden"; }
+            catch (KeyNotFoundException) { error = "not_found"; }
+            catch (InvalidDataException) { error = "too_large"; }
+            catch (Exception ex) when (ex is JsonException or ArgumentException or FormatException) { error = "invalid_request"; }
+            catch (InvalidOperationException) { error = "conflict"; }
+            catch (Exception) { error = "failed"; }
+            lock (_gate)
+            {
+                if (_closed || source.IsCancellationRequested) return;
+                if (error is not null) PeerError(id, error);
+                else if (!_outgoing.Writer.TryWrite(new(reply!))) throw new IOException("移动发送队列已满。");
+            }
+        }
+        catch (Exception) { Close(disconnected: true); }
+        finally
+        {
+            lock (_gate) _incoming.Remove(id);
+            source.Dispose();
+        }
+    }
+
+    private void PeerError(string id, string error)
+    {
+        if (!_outgoing.Writer.TryWrite(new(Encode(new { type = "error", id, error }))))
+            throw new IOException("移动发送队列已满。");
+    }
+
+    private static async Task CancelIncomingAsync(CancellationTokenSource source)
+    {
+        try { await source.CancelAsync().ConfigureAwait(false); }
+        catch (Exception ex) when (ex is ObjectDisposedException or AggregateException) { }
     }
 
     private async Task<JsonElement> ReceiveAsync(CancellationToken ct)
@@ -315,6 +443,7 @@ public sealed class MobileRelayClient : IAsyncDisposable
     private void Close(bool disconnected = false)
     {
         bool notify;
+        CancellationTokenSource[] incoming;
         lock (_gate)
         {
             if (_closed) return;
@@ -325,7 +454,11 @@ public sealed class MobileRelayClient : IAsyncDisposable
             foreach (var call in _pending.Values)
                 call.Reply.TrySetException(new IOException("移动连接已断开。"));
             _pending.Clear();
+            _receivedIds.Clear();
+            incoming = [.. _incoming.Values];
+            _incoming.Clear();
         }
+        foreach (var source in incoming) _ = CancelIncomingAsync(source);
         _socket.Dispose();
         _transport.Dispose();
         if (notify)
