@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "version": "alpine-3.23.7-python-3.12.16-r1",
+  "abi": "arm64-v8a",
+  "minSdk": 26,
+  "archives": [
+    {
+      "asset": "sandbox/alpine-python-aarch64.tgz",
+      "sha256": "fef52b581bad1da37720f69ede923ad958c50c61b044e23887fe750fdcdf2e7d",
+      "maxBytes": 42762240
+    }
+  ],
+  "binaries": [
+    {
+      "name": "libproot.so",
+      "sha256": "aad737c5b546ee7471f133be90ef20f765aa98a303522557ceed3dff76605085"
+    },
+    {
+      "name": "libproot-loader.so",
+      "sha256": "1da54355333cca3fb6ee10e3b82a24df24fb230c99241ce83809bf9e240609b5"
+    },
+    {
+      "name": "libproot-loader32.so",
+      "sha256": "c429996fee730e1a4fe12625b22dab5a5bc2847a4cae274d36fd4a19cd8299a8"
+    },
+    {
+      "name": "libtalloc.so",
+      "sha256": "160d39bc0d7ed946f22310d1d6f20addda21b02b0972dffe929fe49951543941"
+    },
+    {
+      "name": "libandroid-shmem.so",
+      "sha256": "84475798e07c8174dbbfaec70a827fdb02f19ffa69a589380c13e7507fd0e731"
+    }
+  ],
+  "packages": [
+    "python3=3.12.16-r0",
+    "libssl3=3.5.9-r0",
+    "libcrypto3=3.5.9-r0",
+    "musl=1.2.5-r24",
+    "libexpat=2.10.0-r0",
+    "libbz2=1.0.8-r6",
+    "libffi=3.5.2-r0",
+    "gdbm=1.26-r0",
+    "xz-libs=5.8.4-r0",
+    "mpdecimal=4.0.1-r0",
+    "libgcc=15.2.0-r2",
+    "libstdc++=15.2.0-r2",
+    "libncursesw=6.5_p20251123-r0",
+    "ncurses-terminfo-base=6.5_p20251123-r0",
+    "libpanelw=6.5_p20251123-r0",
+    "readline=8.3.1-r0",
+    "sqlite-libs=3.53.4-r0",
+    "zlib=1.3.2-r1"
+  ]
+}

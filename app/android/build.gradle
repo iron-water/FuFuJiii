@@ -1,0 +1,40 @@
+ext {
+    defaultMinSdkVersion = 24
+}
+
+allprojects {
+    repositories {
+        google()
+        mavenCentral()
+    }
+
+    // Flutter's integration_test plugin declares dynamic AndroidX versions.
+    // Pin those requests locally so cached builds do not need remote version
+    // listings. Keep the plugin and its dependencies in the normal build.
+    configurations.configureEach {
+        resolutionStrategy.eachDependency { details ->
+            def fixedTestVersions = [
+                'androidx.test:runner': '1.3.0',
+                'androidx.test:rules': '1.2.0',
+                'androidx.test.espresso:espresso-core': '3.3.0'
+            ]
+            def fixedVersion = fixedTestVersions["${details.requested.group}:${details.requested.name}"]
+            if (fixedVersion != null && details.requested.version?.endsWith('+')) {
+                details.useVersion(fixedVersion)
+                details.because('Reproducible integration_test dependencies without remote version listings')
+            }
+        }
+    }
+}
+
+rootProject.buildDir = '../build'
+subprojects {
+    project.buildDir = "${rootProject.buildDir}/${project.name}"
+}
+subprojects {
+    project.evaluationDependsOn(':app')
+}
+
+tasks.register("clean", Delete) {
+    delete rootProject.buildDir
+}

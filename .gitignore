@@ -1,0 +1,9 @@
+.reference/
+.tools/
+.claude/
+.fufucode/
+artifacts/
+*.tmp
+app/android/.kotlin/
+/adbkey
+/adbkey.pub

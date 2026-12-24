@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- No network, storage, Shizuku, accessibility or supervision permissions. -->
+    <application android:label="FuFuJiii 沙箱独立检查" android:allowBackup="false">
+        <provider android:name="com.mindful.android.sandbox.ProbeProvider"
+            android:authorities="com.fufujiii.sandbox.probe" android:exported="true" />
+    </application>
+</manifest>

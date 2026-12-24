@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="FuFuJiii.Core/FuFuJiii.Core.csproj" />
+  <Project Path="FuFuJiii.Core.Tests/FuFuJiii.Core.Tests.csproj" />
+  <Project Path="FuFuJiii.Android/FuFuJiii.Android.csproj" />
+</Solution>

@@ -1,0 +1,596 @@
+using Android.App;
+using Android.Graphics;
+using Android.Views;
+using Android.Widget;
+using FuFuJiii.Android.Device;
+using FuFuJiii.Android.Supervision;
+using FuFuJiii.Core.Supervision;
+
+namespace FuFuJiii.Android;
+
+/// <summary>
+/// Full multi-domain Workspace tab controlling all ported C# modules:
+/// 1. Linux/Python Sandbox (real SHA-256 install + health probes + interactive Python/Shell execution)
+/// 2. Supervision (live foreground service toggle + add/snooze/disable/delete rules)
+/// 3. Momentum (commitments + pending verdicts + precedent/violation decisions)
+/// 4. Focus &amp; Wellbeing (25m focus session + SQLite atomic backup export)
+/// 5. Notification Replies Inbox (local-only replies + mark reviewed)
+/// 6. Permissions, Shizuku v13 &amp; Today Screen Usage
+/// </summary>
+internal sealed class WorkspacePageController
+{
+    private readonly Activity _activity;
+    private readonly UiKit _ui;
+    private readonly AndroidAppHost _host;
+
+    private TextView _sandboxBadge = null!;
+    private TextView _sandboxMeta = null!;
+    private EditText _sandboxCmd = null!;
+    private Button _sandboxInstallBtn = null!;
+    private Button _sandboxRunBtn = null!;
+    private TextView _sandboxOutput = null!;
+
+    private TextView _supBadge = null!;
+    private Button _supToggleBtn = null!;
+    private EditText _supTitleInput = null!;
+    private EditText _supPkgInput = null!;
+    private LinearLayout _supList = null!;
+
+    private TextView _momBadge = null!;
+    private EditText _momTitleInput = null!;
+    private EditText _momRuleInput = null!;
+    private LinearLayout _momList = null!;
+
+    private TextView _focusStatus = null!;
+    private Button _focusToggleBtn = null!;
+    private TextView _backupStatus = null!;
+
+    private TextView _replyBadge = null!;
+    private LinearLayout _replyList = null!;
+
+    private TextView _permSummary = null!;
+    private TextView _shizukuSummary = null!;
+    private TextView _usageSummary = null!;
+
+    public ScrollView RootView { get; }
+
+    public WorkspacePageController(Activity activity, UiKit ui, AndroidAppHost host)
+    {
+        _activity = activity;
+        _ui = ui;
+        _host = host;
+        RootView = BuildView();
+    }
+
+    private ScrollView BuildView()
+    {
+        var scroll = new ScrollView(_activity) { FillViewport = true, VerticalScrollBarEnabled = false };
+        var body = _ui.Column();
+        body.SetPadding(0, _ui.Dp(4), 0, _ui.Dp(12));
+
+        var title = _ui.Label("工作台", 22, _ui.Colors.Ink, TypefaceStyle.Bold);
+        var subtitle = _ui.Label("纯 C#/.NET 10 原生宿主 · 沙盒、监督、Momentum、通知回复与 Shizuku", 12.5f, _ui.Colors.Muted);
+        body.AddView(title, _ui.FillWidth(0, 2));
+        body.AddView(subtitle, _ui.FillWidth(0, 12));
+
+        body.AddView(BuildSandboxCard());
+        body.AddView(BuildSupervisionCard());
+        body.AddView(BuildMomentumCard());
+        body.AddView(BuildFocusAndBackupCard());
+        body.AddView(BuildNotificationReplyCard());
+        body.AddView(BuildPermissionsShizukuUsageCard());
+
+        scroll.AddView(body, new FrameLayout.LayoutParams(-1, -2));
+        return scroll;
+    }
+
+    private View BuildSandboxCard()
+    {
+        var card = _ui.Card();
+        var header = _ui.Row();
+        header.SetGravity(GravityFlags.CenterVertical);
+        header.AddView(_ui.Label("Linux / Python 沙盒", 16, _ui.Colors.Ink, TypefaceStyle.Bold),
+            new LinearLayout.LayoutParams(0, -2, 1));
+        _sandboxBadge = _ui.Badge("检测中");
+        header.AddView(_sandboxBadge);
+        card.AddView(header, _ui.FillWidth(0, 6));
+
+        _sandboxMeta = _ui.Label("Alpine 3.23 + Python 3.12 (PRoot arm64)", 12.5f, _ui.Colors.Muted);
+        card.AddView(_sandboxMeta, _ui.FillWidth(0, 10));
+
+        var btnRow = _ui.Row();
+        _sandboxInstallBtn = _ui.ActionButton("安装并校验运行时", primary: true, onClick: OnInstallSandbox);
+        _sandboxRunBtn = _ui.ActionButton("运行命令", onClick: OnRunSandboxCommand);
+        btnRow.AddView(_sandboxInstallBtn, _ui.Wrap(8));
+        btnRow.AddView(_sandboxRunBtn, _ui.Wrap(0));
+        card.AddView(btnRow, _ui.FillWidth(0, 10));
+
+        _sandboxCmd = _ui.InputBox("Python 表达式或 /bin/sh 命令", "python3 -c \"import platform,sys; print(sys.version.split()[0], platform.machine(), 6*7)\"");
+        card.AddView(_sandboxCmd, _ui.FillWidth(0, 8));
+
+        _sandboxOutput = _ui.Label("尚未执行沙盒命令。", 12.5f, _ui.Colors.Mint);
+        _sandboxOutput.SetTypeface(Typeface.Monospace, TypefaceStyle.Normal);
+        _sandboxOutput.Background = _ui.Pill(_ui.Colors.Background, 12, _ui.Colors.Hairline);
+        _sandboxOutput.SetPadding(_ui.Dp(12), _ui.Dp(10), _ui.Dp(12), _ui.Dp(10));
+        card.AddView(_sandboxOutput, _ui.FillWidth());
+        return card;
+    }
+
+    private View BuildSupervisionCard()
+    {
+        var card = _ui.Card();
+        var header = _ui.Row();
+        header.SetGravity(GravityFlags.CenterVertical);
+        header.AddView(_ui.Label("本机监督", 16, _ui.Colors.Ink, TypefaceStyle.Bold),
+            new LinearLayout.LayoutParams(0, -2, 1));
+        _supBadge = _ui.Badge("已关闭");
+        header.AddView(_supBadge);
+        card.AddView(header, _ui.FillWidth(0, 8));
+
+        _supTitleInput = _ui.InputBox("规则标题（例如：晚上不刷短视频）");
+        _supPkgInput = _ui.InputBox("可选受限包名（留空则为任务提醒，例如 com.ss.android.ugc.aweme）");
+        card.AddView(_supTitleInput, _ui.FillWidth(0, 6));
+        card.AddView(_supPkgInput, _ui.FillWidth(0, 8));
+
+        var actions = _ui.Row();
+        _supToggleBtn = _ui.ActionButton("开启监督", primary: true, onClick: OnToggleSupervision);
+        var addBtn = _ui.ActionButton("添加规则", onClick: OnAddSupervisionRule);
+        actions.AddView(_supToggleBtn, _ui.Wrap(8));
+        actions.AddView(addBtn, _ui.Wrap(0));
+        card.AddView(actions, _ui.FillWidth(0, 10));
+
+        _supList = _ui.Column();
+        card.AddView(_supList, _ui.FillWidth());
+        return card;
+    }
+
+    private View BuildMomentumCard()
+    {
+        var card = _ui.Card();
+        var header = _ui.Row();
+        header.SetGravity(GravityFlags.CenterVertical);
+        header.AddView(_ui.Label("Momentum 承诺与判例", 16, _ui.Colors.Ink, TypefaceStyle.Bold),
+            new LinearLayout.LayoutParams(0, -2, 1));
+        _momBadge = _ui.Badge("0 活跃");
+        header.AddView(_momBadge);
+        card.AddView(header, _ui.FillWidth(0, 8));
+
+        _momTitleInput = _ui.InputBox("承诺标题（例如：23 点前放下手机）");
+        _momRuleInput = _ui.InputBox("承诺规则描述");
+        card.AddView(_momTitleInput, _ui.FillWidth(0, 6));
+        card.AddView(_momRuleInput, _ui.FillWidth(0, 8));
+
+        var createBtn = _ui.ActionButton("创建自我报告承诺", primary: true, onClick: OnCreateCommitment);
+        card.AddView(createBtn, _ui.Wrap(0, 0));
+
+        _momList = _ui.Column();
+        card.AddView(_momList, _ui.FillWidth(10, 0));
+        return card;
+    }
+
+    private View BuildFocusAndBackupCard()
+    {
+        var card = _ui.Card();
+        card.AddView(_ui.Label("专注时段与数据备份", 16, _ui.Colors.Ink, TypefaceStyle.Bold), _ui.FillWidth(0, 6));
+        _focusStatus = _ui.Label("当前无活跃专注时段。", 13.5f, _ui.Colors.Muted);
+        card.AddView(_focusStatus, _ui.FillWidth(0, 8));
+
+        var row = _ui.Row();
+        _focusToggleBtn = _ui.ActionButton("开始 25 分钟专注", primary: true, onClick: OnToggleFocus);
+        var backupBtn = _ui.ActionButton("导出 SQLite 备份", onClick: OnExportBackup);
+        row.AddView(_focusToggleBtn, _ui.Wrap(8));
+        row.AddView(backupBtn, _ui.Wrap(0));
+        card.AddView(row, _ui.FillWidth(0, 6));
+
+        _backupStatus = _ui.Label("数据库：fufujiii_wellbeing.db（支持原子校验备份与失败回滚）", 12f, _ui.Colors.Muted);
+        card.AddView(_backupStatus, _ui.FillWidth());
+        return card;
+    }
+
+    private View BuildNotificationReplyCard()
+    {
+        var card = _ui.Card();
+        var header = _ui.Row();
+        header.SetGravity(GravityFlags.CenterVertical);
+        header.AddView(_ui.Label("通知回复收件箱（仅存本机）", 16, _ui.Colors.Ink, TypefaceStyle.Bold),
+            new LinearLayout.LayoutParams(0, -2, 1));
+        _replyBadge = _ui.Badge("0 未审阅");
+        header.AddView(_replyBadge);
+        card.AddView(header, _ui.FillWidth(0, 6));
+
+        card.AddView(_ui.Label("通知回复正文严格留在机主本机，绝不会发送给模型。", 12f, _ui.Colors.Muted), _ui.FillWidth(0, 8));
+        _replyList = _ui.Column();
+        card.AddView(_replyList, _ui.FillWidth());
+        return card;
+    }
+
+    private View BuildPermissionsShizukuUsageCard()
+    {
+        var card = _ui.Card();
+        card.AddView(_ui.Label("设备权限、Shizuku 与今日使用", 16, _ui.Colors.Ink, TypefaceStyle.Bold), _ui.FillWidth(0, 6));
+        _permSummary = _ui.Label("加载权限状态中…", 13f, _ui.Colors.Ink);
+        _shizukuSummary = _ui.Label("加载 Shizuku 状态中…", 13f, _ui.Colors.Muted);
+        _usageSummary = _ui.Label("加载今日屏幕使用中…", 13f, _ui.Colors.Muted);
+        card.AddView(_permSummary, _ui.FillWidth(0, 4));
+        card.AddView(_shizukuSummary, _ui.FillWidth(0, 4));
+        card.AddView(_usageSummary, _ui.FillWidth(0, 10));
+
+        var row1 = _ui.Row();
+        row1.AddView(_ui.ActionButton("使用情况权限", onClick: (_, _) => _ = _host.Permissions.OpenCapabilitySettingsAsync("usageAccess")), _ui.Wrap(8));
+        row1.AddView(_ui.ActionButton("通知权限", onClick: (_, _) => _ = _host.Permissions.OpenCapabilitySettingsAsync("notifications")), _ui.Wrap(8));
+        row1.AddView(_ui.ActionButton("悬浮窗", onClick: (_, _) => _ = _host.Permissions.OpenCapabilitySettingsAsync("overlay")), _ui.Wrap(0));
+        card.AddView(row1, _ui.FillWidth(0, 8));
+
+        var row2 = _ui.Row();
+        row2.AddView(_ui.ActionButton("Shizuku 授权", onClick: OnRequestShizuku), _ui.Wrap(8));
+        row2.AddView(_ui.ActionButton("刷新快照", primary: true, onClick: (_, _) => RefreshAll()), _ui.Wrap(0));
+        card.AddView(row2, _ui.FillWidth());
+        return card;
+    }
+
+    public void RefreshAll()
+    {
+        RefreshSandboxUi();
+        RefreshSupervisionUi();
+        RefreshMomentumUi();
+        RefreshFocusUi();
+        RefreshRepliesUi();
+        RefreshDeviceAndShizukuAsync();
+    }
+
+    private void RefreshSandboxUi()
+    {
+        var status = _host.SandboxManager.GetStatus();
+        var isReady = status.State == "ready";
+        _sandboxBadge.Text = status.State;
+        _sandboxBadge.SetTextColor(isReady ? _ui.Colors.Mint : _ui.Colors.Muted);
+        _sandboxBadge.Background = _ui.Pill(isReady ? _ui.Colors.AccentSoft : _ui.Colors.SurfaceElevated, 99);
+        var errPart = string.IsNullOrEmpty(status.Error) ? "" : $" · 错误: {status.Error}";
+        _sandboxMeta.Text = $"版本: {status.RuntimeVersion ?? "未加载"} · ABI: {status.Abi} · 包数: {status.Packages.Count}{errPart}";
+        _sandboxInstallBtn.Text = isReady ? "已就绪（重新校验）" : "安装并校验运行时";
+    }
+
+    private void OnInstallSandbox(object? sender, EventArgs e)
+    {
+        _sandboxInstallBtn.Enabled = false;
+        _sandboxRunBtn.Enabled = false;
+        _sandboxOutput.Text = "正在校验 5 个原生二进制与 rootfs SHA-256、安全解包并执行 Shell + Python 3.12 探针…";
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var status = _host.SandboxManager.InstallRuntime();
+                _activity.RunOnUiThread(() =>
+                {
+                    _sandboxInstallBtn.Enabled = true;
+                    _sandboxRunBtn.Enabled = true;
+                    RefreshSandboxUi();
+                    _sandboxOutput.Text = $"✓ 运行时就绪：{status.RuntimeVersion}\nShell 探针 (printf FUFUJIII) 与 Python 3.12 探针全部通过！";
+                });
+            }
+            catch (Exception ex)
+            {
+                _activity.RunOnUiThread(() =>
+                {
+                    _sandboxInstallBtn.Enabled = true;
+                    _sandboxRunBtn.Enabled = true;
+                    RefreshSandboxUi();
+                    _sandboxOutput.Text = $"安装失败：{ex.Message}";
+                });
+            }
+        });
+    }
+
+    private void OnRunSandboxCommand(object? sender, EventArgs e)
+    {
+        var cmdText = _sandboxCmd.Text?.Trim() ?? "";
+        if (cmdText.Length == 0) return;
+        _sandboxRunBtn.Enabled = false;
+        _sandboxOutput.Text = "正在沙盒中执行…";
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (_host.SandboxManager.GetStatus().State != "ready")
+                    _host.SandboxManager.InstallRuntime();
+
+                var argv = new[] { "/bin/sh", "-c", cmdText };
+                var entry = await _host.SandboxPort.ExecuteAsync(Guid.NewGuid().ToString(), argv, ".", 20_000).ConfigureAwait(false);
+                _activity.RunOnUiThread(() =>
+                {
+                    _sandboxRunBtn.Enabled = true;
+                    RefreshSandboxUi();
+                    var outText = string.IsNullOrEmpty(entry.Output.Text) ? "(无输出)" : entry.Output.Text.TrimEnd();
+                    _sandboxOutput.Text = $"[state={entry.State}, exit={entry.ExitCode?.ToString() ?? "-"}]\n{outText}";
+                });
+            }
+            catch (Exception ex)
+            {
+                _activity.RunOnUiThread(() =>
+                {
+                    _sandboxRunBtn.Enabled = true;
+                    RefreshSandboxUi();
+                    _sandboxOutput.Text = $"执行失败：{ex.Message}";
+                });
+            }
+        });
+    }
+
+    private void RefreshSupervisionUi()
+    {
+        var snap = _host.SupervisionStore.GetSnapshot();
+        _supBadge.Text = snap.Enabled ? $"运行中 · {snap.Rules.Count} 条" : $"已关闭 · {snap.Rules.Count} 条";
+        _supBadge.SetTextColor(snap.Enabled ? _ui.Colors.Mint : _ui.Colors.Muted);
+        _supToggleBtn.Text = snap.Enabled ? "关闭监督" : "开启监督";
+
+        _supList.RemoveAllViews();
+        if (snap.Rules.Count == 0)
+        {
+            _supList.AddView(_ui.Label("暂无监督规则，可在上方添加或通过对话由 Agent 提案。", 12.5f, _ui.Colors.Muted));
+            return;
+        }
+        foreach (var rule in snap.Rules)
+        {
+            var row = _ui.Column();
+            row.Background = _ui.Pill(_ui.Colors.SurfaceElevated, 14);
+            row.SetPadding(_ui.Dp(12), _ui.Dp(10), _ui.Dp(12), _ui.Dp(10));
+            var tag = rule.Kind == "avoidApp" ? $"受限应用 {rule.PackageName}" : "任务提醒";
+            var state = rule.Enabled ? "启用" : "停用";
+            row.AddView(_ui.Label($"{rule.Title}  [{state}]", 14, _ui.Colors.Ink, TypefaceStyle.Bold));
+            row.AddView(_ui.Label($"{tag} · 冷却 {rule.CooldownMinutes} 分钟", 12, _ui.Colors.Muted), _ui.FillWidth(2, 6));
+
+            var btns = _ui.Row();
+            btns.AddView(_ui.ActionButton("稍后 15m", onClick: (_, _) =>
+            {
+                _host.SupervisionStore.ApplyFeedback(Guid.NewGuid().ToString(), "snooze", rule.Id, 15);
+                RefreshSupervisionUi();
+            }), _ui.Wrap(6));
+            btns.AddView(_ui.ActionButton("停用", onClick: (_, _) =>
+            {
+                _host.SupervisionStore.ApplyFeedback(Guid.NewGuid().ToString(), "disable", rule.Id, null);
+                RefreshSupervisionUi();
+            }), _ui.Wrap(6));
+            btns.AddView(_ui.ActionButton("删除", danger: true, onClick: (_, _) =>
+            {
+                var next = _host.SupervisionStore.GetSnapshot().Rules.Where(r => r.Id != rule.Id).ToList();
+                _host.SupervisionStore.CommitDraft(next);
+                RefreshSupervisionUi();
+            }), _ui.Wrap(0));
+            row.AddView(btns);
+            _supList.AddView(row, _ui.FillWidth(0, 8));
+        }
+    }
+
+    private void OnToggleSupervision(object? sender, EventArgs e)
+    {
+        var next = !_host.SupervisionStore.GetSnapshot().Enabled;
+        _host.SupervisionStore.SetEnabled(next);
+        AndroidSupervisionService.SyncServiceState(_activity, next);
+        RefreshSupervisionUi();
+    }
+
+    private void OnAddSupervisionRule(object? sender, EventArgs e)
+    {
+        var title = _supTitleInput.Text?.Trim() ?? "";
+        var pkg = _supPkgInput.Text?.Trim() ?? "";
+        if (title.Length == 0) return;
+        try
+        {
+            var snap = _host.SupervisionStore.GetSnapshot();
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var kind = pkg.Length > 0 ? "avoidApp" : "task";
+            var rule = new SupervisionRule(Guid.NewGuid().ToString(), title, kind, pkg, now, now + 24L * 3600 * 1000, true, 10);
+            var next = snap.Rules.Append(rule).ToList();
+            _host.SupervisionStore.CommitDraft(next, snap.RulesVersion);
+            _supTitleInput.Text = "";
+            _supPkgInput.Text = "";
+            RefreshSupervisionUi();
+        }
+        catch (Exception ex)
+        {
+            Toast.MakeText(_activity, ex.Message, ToastLength.Short)?.Show();
+        }
+    }
+
+    private void RefreshMomentumUi()
+    {
+        var snap = _host.MomentumStore.GetSnapshot();
+        var active = snap.Commitments.Where(static c => c.Status == "active").ToList();
+        var pending = snap.PendingVerdicts.Where(static p => p.Status == "pending").ToList();
+        _momBadge.Text = $"{active.Count} 活跃 · {pending.Count} 待裁决 · {snap.Precedents.Count} 判例";
+        _momList.RemoveAllViews();
+
+        foreach (var pv in pending)
+        {
+            var c = snap.Commitments.FirstOrDefault(x => x.Id == pv.CommitmentId);
+            var box = _ui.Column();
+            box.Background = _ui.Pill(_ui.Colors.DangerSoft, 14);
+            box.SetPadding(_ui.Dp(12), _ui.Dp(10), _ui.Dp(12), _ui.Dp(10));
+            box.AddView(_ui.Label($"待裁决：{c?.Title ?? pv.CommitmentId}", 14, _ui.Colors.DangerText, TypefaceStyle.Bold));
+            box.AddView(_ui.Label($"来源：{pv.Source}", 12, _ui.Colors.Ink), _ui.FillWidth(2, 6));
+            var row = _ui.Row();
+            row.AddView(_ui.ActionButton("确立永久判例", primary: true, onClick: (_, _) =>
+            {
+                _host.MomentumStore.DecideVerdict(Guid.NewGuid().ToString(), pv.Id, "precedent", Guid.NewGuid().ToString(), "机主确认的特殊例外判例");
+                RefreshMomentumUi();
+            }), _ui.Wrap(8));
+            row.AddView(_ui.ActionButton("判定违规并归档", danger: true, onClick: (_, _) =>
+            {
+                _host.MomentumStore.DecideVerdict(Guid.NewGuid().ToString(), pv.Id, "violation");
+                RefreshMomentumUi();
+            }), _ui.Wrap(0));
+            box.AddView(row);
+            _momList.AddView(box, _ui.FillWidth(0, 8));
+        }
+
+        if (active.Count == 0 && pending.Count == 0)
+        {
+            _momList.AddView(_ui.Label("暂无活跃 Momentum 承诺。", 12.5f, _ui.Colors.Muted));
+            return;
+        }
+        foreach (var item in active)
+        {
+            var box = _ui.Column();
+            box.Background = _ui.Pill(_ui.Colors.SurfaceElevated, 14);
+            box.SetPadding(_ui.Dp(12), _ui.Dp(10), _ui.Dp(12), _ui.Dp(10));
+            box.AddView(_ui.Label(item.Title, 14, _ui.Colors.Ink, TypefaceStyle.Bold));
+            box.AddView(_ui.Label(item.RuleText, 12.5f, _ui.Colors.Muted), _ui.FillWidth(2, 6));
+            var row = _ui.Row();
+            row.AddView(_ui.ActionButton("发起待裁决", onClick: (_, _) =>
+            {
+                try
+                {
+                    _host.MomentumStore.RaiseVerdict(Guid.NewGuid().ToString(), item.Id, "manual", ["manual-check"]);
+                    RefreshMomentumUi();
+                }
+                catch (Exception ex) { Toast.MakeText(_activity, ex.Message, ToastLength.Short)?.Show(); }
+            }), _ui.Wrap(8));
+            row.AddView(_ui.ActionButton("归档", danger: true, onClick: (_, _) =>
+            {
+                try
+                {
+                    _host.MomentumStore.ArchiveCommitment(Guid.NewGuid().ToString(), item.Id);
+                    RefreshMomentumUi();
+                }
+                catch (Exception ex) { Toast.MakeText(_activity, ex.Message, ToastLength.Short)?.Show(); }
+            }), _ui.Wrap(0));
+            box.AddView(row);
+            _momList.AddView(box, _ui.FillWidth(0, 8));
+        }
+    }
+
+    private void OnCreateCommitment(object? sender, EventArgs e)
+    {
+        var title = _momTitleInput.Text?.Trim() ?? "";
+        var rule = _momRuleInput.Text?.Trim() ?? "";
+        if (title.Length == 0 || rule.Length == 0)
+        {
+            Toast.MakeText(_activity, "请输入承诺标题和规则描述。", ToastLength.Short)?.Show();
+            return;
+        }
+        try
+        {
+            _host.MomentumStore.CreateCommitment(Guid.NewGuid().ToString(), title, rule, "selfReport", []);
+            _momTitleInput.Text = "";
+            _momRuleInput.Text = "";
+            RefreshMomentumUi();
+        }
+        catch (Exception ex)
+        {
+            Toast.MakeText(_activity, ex.Message, ToastLength.Short)?.Show();
+        }
+    }
+
+    private void RefreshFocusUi()
+    {
+        var snap = _host.WellbeingStore.GetSnapshot();
+        if (snap.ActiveFocusSession is { } active)
+        {
+            var remMin = Math.Max(1, (int)Math.Ceiling(active.RemainingMs(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) / 60_000.0));
+            _focusStatus.Text = $"专注中：{active.Label}（剩余约 {remMin} 分钟）";
+            _focusStatus.SetTextColor(_ui.Colors.Mint);
+            _focusToggleBtn.Text = "结束专注";
+        }
+        else
+        {
+            _focusStatus.Text = $"当前无活跃专注时段 · 应用限制 {snap.Restrictions.Count} 条";
+            _focusStatus.SetTextColor(_ui.Colors.Muted);
+            _focusToggleBtn.Text = "开始 25 分钟专注";
+        }
+    }
+
+    private void OnToggleFocus(object? sender, EventArgs e)
+    {
+        var snap = _host.WellbeingStore.GetSnapshot();
+        if (snap.ActiveFocusSession is not null)
+        {
+            var stopped = _host.WellbeingStore.StopFocusSession();
+            if (stopped is not null) _host.WellbeingDatabase.RecordFocusEvent(stopped, "stopped");
+        }
+        else
+        {
+            var started = _host.WellbeingStore.StartFocusSession("深度专注", 25, []);
+            _host.WellbeingDatabase.RecordFocusEvent(started, "started");
+        }
+        RefreshFocusUi();
+    }
+
+    private void OnExportBackup(object? sender, EventArgs e)
+    {
+        try
+        {
+            var dest = _host.WellbeingDatabase.ExportSnapshotBackup();
+            _backupStatus.Text = $"✓ 已原子导出 SQLite 备份：{System.IO.Path.GetFileName(dest)}";
+            _backupStatus.SetTextColor(_ui.Colors.Mint);
+        }
+        catch (Exception ex)
+        {
+            _backupStatus.Text = $"备份失败：{ex.Message}";
+            _backupStatus.SetTextColor(_ui.Colors.DangerText);
+        }
+    }
+
+    private void RefreshRepliesUi()
+    {
+        var items = _host.NotificationReplyStore.ListAll();
+        var unreviewed = items.Count(static i => !i.Reviewed);
+        _replyBadge.Text = $"{unreviewed} 未审阅 / {items.Count}";
+        _replyList.RemoveAllViews();
+        if (items.Count == 0)
+        {
+            _replyList.AddView(_ui.Label("暂无通知快捷回复。", 12.5f, _ui.Colors.Muted));
+            return;
+        }
+        foreach (var item in items.OrderByDescending(static x => x.ReceivedAtMs).Take(10))
+        {
+            var row = _ui.Row();
+            row.Background = _ui.Pill(_ui.Colors.SurfaceElevated, 12);
+            row.SetPadding(_ui.Dp(10), _ui.Dp(8), _ui.Dp(10), _ui.Dp(8));
+            row.SetGravity(GravityFlags.CenterVertical);
+            var col = _ui.Column();
+            col.AddView(_ui.Label(item.Text, 13.5f, _ui.Colors.Ink));
+            col.AddView(_ui.Label($"{item.RuleTitle} · {(item.Reviewed ? "已审阅" : "未审阅")}", 11.5f, _ui.Colors.Muted));
+            row.AddView(col, new LinearLayout.LayoutParams(0, -2, 1));
+            if (!item.Reviewed)
+            {
+                row.AddView(_ui.ActionButton("已阅", onClick: (_, _) =>
+                {
+                    _host.NotificationReplyStore.MarkReviewed(item.Id);
+                    RefreshRepliesUi();
+                }));
+            }
+            _replyList.AddView(row, _ui.FillWidth(0, 6));
+        }
+    }
+
+    private void OnRequestShizuku(object? sender, EventArgs e)
+    {
+        var ok = _host.Shizuku.RequestPermission();
+        Toast.MakeText(_activity, ok ? "已发起 Shizuku 授权请求。" : "未检测到运行中的 Shizuku 服务。", ToastLength.Short)?.Show();
+        RefreshDeviceAndShizukuAsync();
+    }
+
+    private void RefreshDeviceAndShizukuAsync()
+    {
+        _ = Task.Run(async () =>
+        {
+            var dev = await _host.DeviceStatus.GetDeviceStatusAsync().ConfigureAwait(false);
+            var shz = await _host.Shizuku.GetStatusAsync().ConfigureAwait(false);
+            var usage = await _host.UsageStats.GetTodayUsageAsync().ConfigureAwait(false);
+            _activity.RunOnUiThread(() =>
+            {
+                static string Flag(bool v) => v ? "✓" : "✗";
+                _permSummary.Text = $"权限：使用情况 {Flag(dev.UsageAccessGranted)} · 通知 {Flag(dev.NotificationsGranted)} · 悬浮窗 {Flag(dev.OverlayGranted)} · 精确闹钟 {Flag(dev.ExactAlarmsGranted)}";
+                _shizukuSummary.Text = $"Shizuku：{shz.State}（管理器={(shz.ManagerInstalled ? "已装" : "未装")}，版本={shz.BackendVersion?.ToString() ?? "-"}，UID={shz.BackendUid?.ToString() ?? "-"}）";
+                if (!usage.PermissionGranted)
+                    _usageSummary.Text = "今日使用：需先授予「使用情况访问权限」。";
+                else
+                {
+                    var mins = usage.TotalScreenTimeMs / 60_000;
+                    var topStr = string.Join("、", usage.TopApps.Take(3).Select(a => $"{a.Label} {a.ScreenTimeMs / 60_000}m"));
+                    _usageSummary.Text = $"今日屏幕使用：{mins} 分钟" + (topStr.Length > 0 ? $"（{topStr}）" : "");
+                }
+            });
+        });
+    }
+}

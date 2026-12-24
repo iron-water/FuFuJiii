@@ -1,0 +1,61 @@
+plugins {
+    id 'com.android.application' version '8.11.1'
+    id 'org.jetbrains.kotlin.android' version '2.2.20'
+}
+
+def product = file('../../../app/android/app')
+android {
+    namespace 'com.fufujiii.sandbox.probe'
+    compileSdk 36
+    ndkVersion '27.0.12077973'
+    defaultConfig {
+        applicationId 'com.fufujiii.sandbox.probe'
+        minSdk 26
+        targetSdk 36
+        versionCode 1
+        versionName '1.0'
+        ndk { abiFilters 'arm64-v8a' }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+    sourceSets {
+        main {
+            java.srcDir layout.buildDirectory.dir('sandboxSources')
+            assets.srcDir new File(product, 'src/main/assets')
+            jniLibs.srcDirs = [new File(product, 'src/main/jniLibs'), layout.buildDirectory.dir('launcher')]
+        }
+    }
+    packagingOptions.jniLibs {
+        useLegacyPackaging = true
+        keepDebugSymbols += ['**/*.so']
+    }
+}
+
+def sandboxSources = tasks.register('copySandboxSources', Sync) {
+    from(new File(product, 'src/main/java/com/mindful/android/sandbox')) {
+        exclude 'SandboxBridge.kt' // Flutter bridge is verified in the product build.
+    }
+    into layout.buildDirectory.dir('sandboxSources')
+}
+tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
+    dependsOn sandboxSources
+}
+
+def launcher = tasks.register('buildLauncher', Exec) {
+    def source = new File(product, 'src/main/cpp/sandbox/exec.c')
+    def output = layout.buildDirectory.file('launcher/arm64-v8a/libfufujiii_sandbox_exec.so')
+    inputs.file(source)
+    outputs.file(output)
+    doFirst {
+        def host = System.getProperty('os.name').toLowerCase().contains('windows') ? 'windows-x86_64' : 'linux-x86_64'
+        def chain = new File(android.ndkDirectory, "toolchains/llvm/prebuilt/${host}")
+        output.get().asFile.parentFile.mkdirs()
+        commandLine new File(chain, host.startsWith('windows') ? 'bin/clang.exe' : 'bin/clang'),
+            '--target=aarch64-linux-android26', "--sysroot=${chain}/sysroot", '-fPIE', '-pie',
+            '-Os', '-Wall', '-Wextra', '-Werror', '-Wl,-z,max-page-size=16384', source, '-o', output.get().asFile
+    }
+}
+tasks.named('preBuild').configure { dependsOn launcher }
