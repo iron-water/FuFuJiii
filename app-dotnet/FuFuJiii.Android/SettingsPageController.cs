@@ -684,7 +684,8 @@ internal sealed class SettingsPageController
                 {
                     "Off" => "Tailscale 已关闭。",
                     "Running" => $"已连接\n{string.Join('\n', new[] { snapshot.DnsName }.Concat(snapshot.Addresses).Where(s => !string.IsNullOrEmpty(s)))}",
-                    "NeedsLogin" => "等待 Tailscale 授权。授权完成后返回此页查看状态。",
+                    "NeedsLogin" when loginUri is null => "节点需要登录。请点「刷新状态」获取授权入口。",
+                    "NeedsLogin" => "节点需要登录。点「在浏览器中授权」，完成后返回此页刷新状态。",
                     "NeedsMachineAuth" => "等待 Tailnet 管理员批准此节点。",
                     _ => $"节点状态 · {snapshot.State}",
                 };

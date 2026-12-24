@@ -61,6 +61,13 @@ try {
     & $go mod edit -modfile $modfile -replace "tailscale.com=$tailscaleSource"
 
     $binary = Join-Path $output 'libfufujiii_tailscale_exec.so'
+    # Keep the private helper protocol on stdout. Only fixed diagnostic names may enter Android logs.
+    $helperSource = Get-Content -LiteralPath $launcher -Raw
+    if (!$helperSource.Contains('Logf: logger.Discard, UserLogf: logger.Discard') -or
+        !$helperSource.Contains('"tsnet: login required"') -or
+        (Get-Content -LiteralPath $tsnetSource -Raw).Contains($loginLog)) {
+        throw 'Tailscale 日志脱敏或登录提示未接入。'
+    }
     & $go build -p 4 -modfile $modfile -trimpath -ldflags '-s -w' -o $binary $launcher
     Copy-Item -LiteralPath (Join-Path $tailscaleSource 'LICENSE') -Destination (Join-Path $output 'LICENSE.tailscale') -Force
     Get-FileHash -LiteralPath $binary -Algorithm SHA256

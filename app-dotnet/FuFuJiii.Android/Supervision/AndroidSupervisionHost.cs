@@ -221,6 +221,7 @@ public sealed class AndroidSupervisionService : Service
     public override void OnDestroy()
     {
         _notifications?.Stop();
+        AndroidAppHost.Get(this).ReleaseNetworkNode();
         _cts?.Cancel();
         _cts?.Dispose();
         _cts = null;

@@ -206,13 +206,27 @@ internal sealed class AndroidAppHost
     public AndroidDeviceStatusService DeviceStatus { get; }
     public AndroidUsageStatsService UsageStats { get; }
     public AndroidShizukuClient Shizuku { get; }
-    public AndroidTailscaleNode Tailscale { get; }
+    private readonly object _nodeGate = new();
+    private AndroidTailscaleNode? _tailscale;
+    public AndroidTailscaleNode Tailscale
+    {
+        get { lock (_nodeGate) return _tailscale ??= new AndroidTailscaleNode(_appContext); }
+    }
+
+    public void ReleaseNetworkNode()
+    {
+        AndroidTailscaleNode? node;
+        lock (_nodeGate) { node = _tailscale; _tailscale = null; }
+        // The helper may be waiting on a bounded local RPC. Teardown must not block the Android main thread.
+        if (node is not null) _ = Task.Run(node.Dispose);
+    }
     public SandboxManagerCore SandboxManager { get; }
     public ManagerSandboxPort SandboxPort => Agent.Sandbox ?? throw new InvalidOperationException("请先打开会话。");
     public SessionProjects Projects { get; }
     public FileAgentSessionStore SessionStore { get; }
     public AgentToolRegistry ToolRegistry { get; }
     public AndroidAgentHost Agent { get; }
+    internal global::FuFuJiii.Core.Remote.RemoteHostController Remote { get; }
     public ReminderStore Reminders { get; }
 
     private readonly Context _appContext;
@@ -238,7 +252,6 @@ internal sealed class AndroidAppHost
         DeviceStatus = new AndroidDeviceStatusService(Permissions);
         UsageStats = new AndroidUsageStatsService(appContext, Permissions);
         Shizuku = new AndroidShizukuClient(appContext, Permissions.IsCapabilityGranted);
-        Tailscale = new AndroidTailscaleNode(appContext);
 
         var sandboxBase = Path.Combine(filesDir, "sandbox");
         var installer = new AndroidRuntimeInstaller(appContext, Path.Combine(sandboxBase, "runtime"));
@@ -252,6 +265,8 @@ internal sealed class AndroidAppHost
         ToolRegistry = new AgentToolRegistry();
 
         Agent = new AndroidAgentHost(this);
+        Remote = new(new global::FuFuJiii.Android.Remote.RemoteCredentialStore(appContext),
+            global::Android.OS.SystemClock.ElapsedRealtime);
     }
 
     public static AndroidAppHost Get(Context context)

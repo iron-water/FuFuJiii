@@ -31,6 +31,10 @@ public sealed partial class MainActivity : Activity
     private UiKit _ui = null!;
     private WorkspacePageController _workspace = null!;
     private AndroidAgentHost Agent => _host.Agent;
+    private global::FuFuJiii.Core.Remote.RemoteHostController Remote => _host.Remote;
+    private readonly Dictionary<(string? Host, string? Session), string> _drafts = [];
+    private (string? Host, string? Session) _composerTarget;
+    private Button _remoteBtn = null!;
     internal const string OpenChatAction = "io.fufujiii.dotnet.preview.OPEN_CHAT";
     private ModelProtocolKind _selectedProtocol = ModelProtocolKind.OpenAiCompatible;
     private Page _selectedPage = Page.Chat;
@@ -113,6 +117,8 @@ public sealed partial class MainActivity : Activity
         Agent.Changed += QueueRender;
         Agent.Turn.Changed += QueueRender;
         Agent.Approvals.Changed += QueueRender;
+        Remote.Changed += QueueRender;
+        _ = RestoreRemoteAsync();
         _assistantBubble = null;
         if (!Supervision.AndroidSupervisionService.SyncServiceState(this, _host.SupervisionStore.GetSnapshot().Enabled))
             Toast.MakeText(this, "前台服务启动失败，后台运行和提醒可能中断。", ToastLength.Long)?.Show();
@@ -128,6 +134,16 @@ public sealed partial class MainActivity : Activity
                 prefs.Edit()?.PutBoolean("requested", true)?.Apply();
                 RequestPermissions([global::Android.Manifest.Permission.PostNotifications], 4202);
             }
+        }
+    }
+
+    private async Task RestoreRemoteAsync()
+    {
+        try { await Remote.InitializeAsync(); }
+        catch (Exception)
+        {
+            if (!_destroyed && _foreground)
+                Toast.MakeText(this, "无法读取远端配对，已保留本机对话与配对记录。", ToastLength.Long)?.Show();
         }
     }
 
@@ -193,6 +209,8 @@ public sealed partial class MainActivity : Activity
         Agent.Changed -= QueueRender;
         Agent.Turn.Changed -= QueueRender;
         Agent.Approvals.Changed -= QueueRender;
+        Remote.Changed -= QueueRender;
+        DismissRemoteDialog();
         DismissApproval();
         Agent.ViewVisible(false);
         base.OnStop();
@@ -255,6 +273,9 @@ public sealed partial class MainActivity : Activity
         titleCol.AddView(_mode);
         header.AddView(titleCol, new LinearLayout.LayoutParams(0, -2, 1));
 
+        _remoteBtn = _ui.ActionButton("远端", onClick: (_, _) => ShowRemoteHosts());
+        _remoteBtn.ContentDescription = "远端宿主与会话";
+        header.AddView(_remoteBtn, _ui.Wrap(4));
         _historyBtn = _ui.ActionButton("项目", onClick: (_, _) => ShowHistoryDialog());
         header.AddView(_historyBtn, _ui.Wrap(8));
 
@@ -785,6 +806,8 @@ public sealed partial class MainActivity : Activity
         if (page != Page.Settings && _selectedPage == Page.Settings)
             _settings.HideKeyboard();
         _selectedPage = page;
+        if (page != Page.Chat) DismissRemoteDialog();
+        else if (_foreground && _loaded) QueueRender();
         _chatPage.Visibility = page == Page.Chat ? ViewStates.Visible : ViewStates.Gone;
         _workspace.RootView.Visibility = page == Page.Workspace ? ViewStates.Visible : ViewStates.Gone;
         _settings.RootView.Visibility = page == Page.Settings ? ViewStates.Visible : ViewStates.Gone;
@@ -839,6 +862,7 @@ public sealed partial class MainActivity : Activity
         _status.Text = running ? "正在处理本机工具与生成答复…" : "";
         _newChatBtn.Enabled = _loaded && !running;
         _historyBtn.Enabled = _loaded && !running;
+        _remoteBtn.Enabled = _loaded && !running;
     }
 
     private void ScrollToBottom() => _scroll.Post(() => _scroll.FullScroll(FocusSearchDirection.Down));

@@ -11,11 +11,23 @@ internal sealed record TailscaleStatus(string State, string? DnsName, string[] A
     public bool Connected => State == "Running";
 }
 
-internal sealed class AndroidTailscaleNode(Context context)
+internal sealed class AndroidTailscaleNode(Context context) : IDisposable
 {
     private const string Launcher = "libfufujiii_tailscale_exec.so";
     private readonly object _gate = new();
     private Helper? _helper;
+    private bool _disposed;
+
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            try { CloseHelper(); }
+            catch (System.Exception) { global::Android.Util.Log.Warn("NetworkNode", "helper cleanup failed"); }
+        }
+    }
 
     public bool Available => context.ApplicationInfo?.NativeLibraryDir is { } dir
         && File.Exists(Path.Combine(dir, Launcher));
@@ -30,6 +42,7 @@ internal sealed class AndroidTailscaleNode(Context context)
     {
         lock (_gate)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (!Available)
                 throw new InvalidOperationException("此版本未包含 Tailscale 运行库。");
             if (_helper is { Alive: true })
@@ -85,6 +98,7 @@ internal sealed class AndroidTailscaleNode(Context context)
 
     private TailscaleStatus ReadLocked()
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         if (_helper is null)
             return new TailscaleStatus("Off", null, [], null);
 
@@ -98,7 +112,8 @@ internal sealed class AndroidTailscaleNode(Context context)
             : [];
         Uri? login = null;
         if (Uri.TryCreate(ReadString(root, "AuthURL"), UriKind.Absolute, out var uri)
-            && uri.Scheme == Uri.UriSchemeHttps && uri.IdnHost == "login.tailscale.com")
+            && uri.Scheme == Uri.UriSchemeHttps && uri.IsDefaultPort && uri.UserInfo.Length == 0
+            && uri.IdnHost == "login.tailscale.com" && state == "NeedsLogin")
             login = uri;
 
         return new TailscaleStatus(state, dns, addresses, login);
@@ -111,11 +126,16 @@ internal sealed class AndroidTailscaleNode(Context context)
             var response = _helper!.Request(request);
             using var json = JsonDocument.Parse(response);
             if (json.RootElement.TryGetProperty("code", out var code) && code.GetInt32() != 0)
-                throw new InvalidOperationException($"Tailscale 操作失败（{code.GetInt32()}）。");
+            {
+                var stage = code.GetInt32() switch { 1 => "start", 2 => "status", 3 => "proxy", 4 => "close", _ => "protocol" };
+                global::Android.Util.Log.Warn("NetworkNode", $"helper failed at {stage}");
+                throw new InvalidOperationException($"Tailscale 操作失败（{stage}）。");
+            }
             return json.RootElement.Clone();
         }
-        catch
+        catch (System.Exception ex)
         {
+            global::Android.Util.Log.Warn("NetworkNode", ex is TimeoutException ? "helper timed out" : "helper RPC failed");
             CloseHelper();
             throw;
         }
@@ -140,8 +160,22 @@ internal sealed class AndroidTailscaleNode(Context context)
         public Helper(Process process)
         {
             _process = process;
+            _ = DrainDiagnosticsAsync(process.ErrorStream!);
             _input = new StreamWriter(process.OutputStream!, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
             _output = new StreamReader(process.InputStream!, Encoding.UTF8, detectEncodingFromByteOrderMarks: false);
+        }
+
+        private static async Task DrainDiagnosticsAsync(Stream stderr)
+        {
+            // Native output may include authentication links, node identifiers or private addresses.
+            try
+            {
+                using var reader = new StreamReader(stderr);
+                while (await reader.ReadLineAsync().ConfigureAwait(false) is { } line)
+                    if (line is "tsnet: starting" or "tsnet: ready" or "tsnet: login required" or "tsnet: closed")
+                        global::Android.Util.Log.Info("NetworkNode", line);
+            }
+            catch (System.Exception) { /* Process shutdown closes the pipe. */ }
         }
 
         public bool Alive => _process.IsAlive;

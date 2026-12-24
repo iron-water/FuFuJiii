@@ -18,6 +18,7 @@ public sealed partial class MainActivity
     {
         try
         {
+            if (Remote.Target is not null) await Remote.LeaveAsync();
             await Agent.SelectAsync(id, newProjectName);
             if (!_destroyed) SwitchPage(Page.Chat);
         }
@@ -88,13 +89,16 @@ public sealed partial class MainActivity
 
     private void OnSendOrStop(object? sender, EventArgs e)
     {
+        // A posted render can lag a navigation event. Never send a draft to a different destination.
+        if (_composerTarget != ComposerTarget()) { QueueRender(); return; }
+        if (SendOrStopRemote()) return;
         if (Agent.Turn.Running) Agent.Turn.Stop();
         else SendCurrentInput();
     }
 
     private async void SendCurrentInput()
     {
-        if (!_loaded || !Agent.Ready || Agent.Turn.Running || _applyingModel) return;
+        if (!_loaded || !Agent.Ready || Agent.Turn.Running || _applyingModel || Remote.Target is not null) return;
         var text = _input.Text?.Trim() ?? "";
         if (text.Length == 0) return;
         if (text.Length > 8000)
@@ -102,12 +106,13 @@ public sealed partial class MainActivity
             Toast.MakeText(this, "输入不能超过 8000 个字符。", ToastLength.Short)?.Show();
             return;
         }
+        var target = _composerTarget;
         _input.Text = "";
         try { await Agent.SendAsync(text); }
         catch (Exception ex)
         {
             if (_destroyed) return;
-            _input.Text = text;
+            RestoreFailedDraft(target, text);
             Toast.MakeText(this, $"未发送（{ex.GetType().Name}）", ToastLength.Long)?.Show();
         }
     }
@@ -122,8 +127,43 @@ public sealed partial class MainActivity
         }, 45);
     }
 
+    private (string? Host, string? Session) ComposerTarget() => Remote.Target is { } target
+        ? (target.HostId, target.SessionId) : (null, Agent.SessionId);
+
+    private void RestoreFailedDraft((string? Host, string? Session) target, string text)
+    {
+        if (_composerTarget == target && ComposerTarget() == target && string.IsNullOrEmpty(_input.Text))
+            _input.Text = text;
+        else if (target.Host is null || Remote.Hosts.Any(host => host.HostId == target.Host))
+            _drafts.TryAdd(target, text);
+    }
+
     private void RenderChat()
     {
+        var target = ComposerTarget();
+        if (_composerTarget != target)
+        {
+            if (_input.Text is { Length: > 0 } draft &&
+                (_composerTarget.Host is null || Remote.Hosts.Any(h => h.HostId == _composerTarget.Host)))
+                _drafts[_composerTarget] = draft;
+            _composerTarget = target;
+            _input.Text = _drafts.Remove(target, out var saved) ? saved : "";
+            _assistantBubble = null;
+            DismissRemotePrompt();
+            _remoteRenderKey = null;
+            _displayedRemoteTarget = null;
+            _remoteAnsweredPending.Clear();
+        }
+        if (target.Host is not null)
+        {
+            _remoteBtn.Enabled = _historyBtn.Enabled = _loaded;
+            _newChatBtn.Enabled = false;
+            _input.Hint = "发消息到远端会话";
+            if (_selectedPage == Page.Chat && RenderRemoteChat()) return;
+            if (_selectedPage != Page.Chat) return;
+        }
+        _input.Enabled = true;
+        _input.Hint = "发消息给 FuFuJiii";
         var progress = Agent.Turn.Progress;
         _mode.Text = Agent.Project is { } project ? $"{project.Name} · {Agent.Mode}" : Agent.Mode;
         SetRunning(progress is not null);
