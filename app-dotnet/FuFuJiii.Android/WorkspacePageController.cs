@@ -12,14 +12,14 @@ namespace FuFuJiii.Android;
 
 /// <summary>
 /// Full multi-domain Workspace tab controlling all ported C# modules:
-/// 1. Linux/Python Sandbox (real SHA-256 install + health probes + interactive Python/Shell execution)
+/// 1. Debian glibc arm64 Sandbox (on-demand install + cancel + SHA-256/health probes + project Shell execution)
 /// 2. Supervision (live foreground service toggle + add/snooze/disable/delete rules)
 /// 3. Momentum (commitments + pending verdicts + precedent/violation decisions)
 /// 4. Focus &amp; Wellbeing (25m focus session + SQLite atomic backup export)
 /// 5. Notification Replies Inbox (local-only replies + mark reviewed)
 /// 6. Permissions, Shizuku v13 &amp; Today Screen Usage
 /// </summary>
-internal sealed class WorkspacePageController
+internal sealed partial class WorkspacePageController
 {
     private readonly Activity _activity;
     private readonly UiKit _ui;
@@ -27,10 +27,18 @@ internal sealed class WorkspacePageController
 
     private TextView _sandboxBadge = null!;
     private TextView _sandboxMeta = null!;
+    private TextView _sandboxInfo = null!;
     private EditText _sandboxCmd = null!;
     private Button _sandboxInstallBtn = null!;
+    private Button _sandboxCancelBtn = null!;
     private Button _sandboxRunBtn = null!;
     private TextView _sandboxOutput = null!;
+    private bool _sandboxInstalling;
+    private bool _sandboxCancelRequested;
+    private bool _sandboxInstallPreparing;
+    private bool _sandboxRunning;
+    private CancellationTokenSource? _sandboxInstallCts;
+    private CancellationTokenSource? _sandboxRunCts;
 
     private TextView _supBadge = null!;
     private Button _supToggleBtn = null!;
@@ -66,6 +74,7 @@ internal sealed class WorkspacePageController
         _ui = ui;
         _host = host;
         RootView = BuildView();
+        HookWorkspaceAgentEvents();
     }
 
     private ScrollView BuildView()
@@ -80,6 +89,7 @@ internal sealed class WorkspacePageController
         body.AddView(subtitle, _ui.FillWidth(0, 12));
 
         body.AddView(BuildSandboxCard());
+        body.AddView(BuildCodingCard());
         body.AddView(BuildSupervisionCard());
         body.AddView(BuildMomentumCard());
         body.AddView(BuildFocusAndBackupCard());
@@ -95,24 +105,34 @@ internal sealed class WorkspacePageController
         var card = _ui.Card();
         var header = _ui.Row();
         header.SetGravity(GravityFlags.CenterVertical);
-        header.AddView(_ui.Label("Linux / Python 沙盒", 16, _ui.Colors.Ink, TypefaceStyle.Bold),
+        header.AddView(_ui.Label("Debian / glibc 沙盒（arm64）", 16, _ui.Colors.Ink, TypefaceStyle.Bold),
             new LinearLayout.LayoutParams(0, -2, 1));
         _sandboxBadge = _ui.Badge("检测中");
         header.AddView(_sandboxBadge);
         card.AddView(header, _ui.FillWidth(0, 6));
 
-        _sandboxMeta = _ui.Label("Alpine 3.23 + Python 3.12 (PRoot arm64)", 12.5f, _ui.Colors.Muted);
-        card.AddView(_sandboxMeta, _ui.FillWidth(0, 10));
+        _sandboxMeta = _ui.Label("Debian glibc arm64 运行时（按需下载，显式安装）", 12.5f, _ui.Colors.Muted);
+        card.AddView(_sandboxMeta, _ui.FillWidth(0, 6));
+        _sandboxInfo = _ui.Label("安装前会告知下载与空间需求；运行时不会自动下载。", 12f, _ui.Colors.Muted);
+        card.AddView(_sandboxInfo, _ui.FillWidth(0, 10));
 
-        var btnRow = _ui.Row();
-        _sandboxInstallBtn = _ui.ActionButton("安装并校验运行时", primary: true, onClick: OnInstallSandbox);
-        _sandboxRunBtn = _ui.ActionButton("运行命令", onClick: OnRunSandboxCommand);
-        btnRow.AddView(_sandboxInstallBtn, _ui.Wrap(8));
-        btnRow.AddView(_sandboxRunBtn, _ui.Wrap(0));
-        card.AddView(btnRow, _ui.FillWidth(0, 10));
+        var installRow = _ui.Row();
+        _sandboxInstallBtn = _ui.ActionButton("下载并安装运行时", primary: true, onClick: OnInstallSandbox);
+        _sandboxInstallBtn.Enabled = false;
+        _sandboxCancelBtn = _ui.ActionButton("取消安装", danger: true, onClick: OnCancelSandboxInstall);
+        _sandboxCancelBtn.Visibility = ViewStates.Gone;
+        installRow.AddView(_sandboxInstallBtn, _ui.Wrap(8));
+        installRow.AddView(_sandboxCancelBtn, _ui.Wrap(0));
+        card.AddView(installRow, _ui.FillWidth(0, 10));
 
-        _sandboxCmd = _ui.InputBox("Python 表达式或 /bin/sh 命令", "python3 -c \"import platform,sys; print(sys.version.split()[0], platform.machine(), 6*7)\"");
+        _sandboxCmd = _ui.InputBox("项目沙盒内 /bin/sh 命令（需先打开会话并安装运行时）",
+            "python3 -c \"import platform,sys; print(sys.version.split()[0], platform.machine())\"");
         card.AddView(_sandboxCmd, _ui.FillWidth(0, 8));
+
+        _sandboxRunBtn = _ui.ActionButton("运行命令", onClick: OnRunSandboxCommand);
+        _sandboxRunBtn.Enabled = false;
+        card.AddView(_sandboxRunBtn, _ui.Wrap(0));
+        card.AddView(_ui.Label("命令在项目工作区中执行，受四档沙盒模式约束。", 12f, _ui.Colors.Muted), _ui.FillWidth(4, 8));
 
         _sandboxOutput = _ui.Label("尚未执行沙盒命令。", 12.5f, _ui.Colors.Mint);
         _sandboxOutput.SetTypeface(Typeface.Monospace, TypefaceStyle.Normal);
@@ -237,6 +257,7 @@ internal sealed class WorkspacePageController
 
     public void RefreshAll()
     {
+        RefreshCodingUi(forceReloadCheckpoints: true);
         RefreshSandboxUi();
         RefreshSupervisionUi();
         RefreshMomentumUi();
@@ -248,79 +269,140 @@ internal sealed class WorkspacePageController
     private void RefreshSandboxUi()
     {
         var status = _host.SandboxManager.GetStatus();
+        EnsureRuntimeInstallInfo();
         var isReady = status.State == "ready";
-        _sandboxBadge.Text = status.State;
+        var canceled = status.State == "error" && string.Equals(status.Error, "install_cancelled", StringComparison.Ordinal);
+        var badgeText = status.State switch
+        {
+            "ready" => "已就绪",
+            "installing" => "安装中",
+            "notInstalled" => "未安装",
+            "installedUnverified" => "待校验",
+            "unsupported" => "不支持",
+            "error" when canceled => "已取消",
+            "error" => "错误",
+            _ => status.State,
+        };
+        _sandboxBadge.Text = badgeText;
         _sandboxBadge.SetTextColor(isReady ? _ui.Colors.Mint : _ui.Colors.Muted);
         _sandboxBadge.Background = _ui.Pill(isReady ? _ui.Colors.AccentSoft : _ui.Colors.SurfaceElevated, 99);
-        var errPart = string.IsNullOrEmpty(status.Error) ? "" : $" · 错误: {status.Error}";
-        _sandboxMeta.Text = $"版本: {status.RuntimeVersion ?? "未加载"} · ABI: {status.Abi} · 包数: {status.Packages.Count}{errPart}";
-        _sandboxInstallBtn.Text = isReady ? "已就绪（重新校验）" : "安装并校验运行时";
+        var versionPart = string.IsNullOrWhiteSpace(status.RuntimeVersion) ? "未安装" : status.RuntimeVersion;
+        var errPart = string.IsNullOrWhiteSpace(status.Error) ? "" : $" · 错误 {status.Error}";
+        _sandboxMeta.Text = $"Debian glibc arm64 · {badgeText} · 版本 {versionPart} · ABI {status.Abi} · 包数 {status.Packages.Count}{errPart}";
+        _sandboxInfo.Text = FormatRuntimeInstallInfo();
+        _sandboxInfo.SetTextColor(IsRuntimeSpaceInsufficient() ? _ui.Colors.DangerText : _ui.Colors.Muted);
+
+        var coding = _host.Agent.Coding;
+        var port = _host.Agent.Sandbox;
+        var hasProjectPort = coding is not null && port is not null
+            && string.Equals(coding.ProjectId, port.ProjectId, StringComparison.Ordinal);
+        _sandboxInstallBtn.Text = _sandboxInstalling ? "正在下载并安装…"
+            : _sandboxInstallPreparing ? "正在读取运行时清单…"
+            : status.State == "ready" ? "运行时已就绪"
+            : status.State == "installedUnverified" ? "校验并启用运行时"
+            : "下载并安装运行时";
+        _sandboxInstallBtn.Enabled = !_sandboxInstalling && !_sandboxInstallPreparing && !_sandboxRunning
+            && status.Supported && status.State is not ("ready" or "installing");
+        _sandboxCancelBtn.Visibility = _sandboxInstalling ? ViewStates.Visible : ViewStates.Gone;
+        _sandboxCancelBtn.Enabled = _sandboxInstalling && !_sandboxCancelRequested;
+        _sandboxCancelBtn.Text = _sandboxCancelRequested ? "正在取消…" : "取消安装";
+        _sandboxCmd.Enabled = !_sandboxInstalling && !_sandboxRunning;
+        _sandboxRunBtn.Text = _sandboxRunning ? "执行中…" : "运行命令";
+        _sandboxRunBtn.Enabled = !_sandboxInstalling && !_sandboxRunning && isReady && hasProjectPort
+            && coding!.Mode != SandboxMode.Plan;
     }
 
-    private void OnInstallSandbox(object? sender, EventArgs e)
+    private async void OnRunSandboxCommand(object? sender, EventArgs e)
     {
-        _sandboxInstallBtn.Enabled = false;
-        _sandboxRunBtn.Enabled = false;
-        _sandboxOutput.Text = "正在校验 5 个原生二进制与 rootfs SHA-256、安全解包并执行 Shell + Python 3.12 探针…";
-        _ = Task.Run(() =>
+        if (_sandboxRunning || _sandboxInstalling) return;
+        var status = _host.SandboxManager.GetStatus();
+        if (status.State != "ready")
         {
-            try
-            {
-                var status = _host.SandboxManager.InstallRuntime();
-                _activity.RunOnUiThread(() =>
-                {
-                    _sandboxInstallBtn.Enabled = true;
-                    _sandboxRunBtn.Enabled = true;
-                    RefreshSandboxUi();
-                    _sandboxOutput.Text = $"✓ 运行时就绪：{status.RuntimeVersion}\nShell 探针 (printf FUFUJIII) 与 Python 3.12 探针全部通过！";
-                });
-            }
-            catch (Exception ex)
-            {
-                _activity.RunOnUiThread(() =>
-                {
-                    _sandboxInstallBtn.Enabled = true;
-                    _sandboxRunBtn.Enabled = true;
-                    RefreshSandboxUi();
-                    _sandboxOutput.Text = $"安装失败：{ex.Message}";
-                });
-            }
-        });
-    }
-
-    private void OnRunSandboxCommand(object? sender, EventArgs e)
-    {
+            _sandboxOutput.Text = "运行时尚未就绪：请先点击「下载并安装运行时」。本页不会在执行命令时隐式下载。";
+            _sandboxOutput.SetTextColor(_ui.Colors.DangerText);
+            return;
+        }
         var cmdText = _sandboxCmd.Text?.Trim() ?? "";
         if (cmdText.Length == 0) return;
-        _sandboxRunBtn.Enabled = false;
-        _sandboxOutput.Text = "正在沙盒中执行…";
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                if (_host.SandboxManager.GetStatus().State != "ready")
-                    _host.SandboxManager.InstallRuntime();
 
-                var argv = new[] { "/bin/sh", "-c", cmdText };
-                var entry = await _host.SandboxPort.ExecuteAsync(Guid.NewGuid().ToString(), argv, ".", 20_000).ConfigureAwait(false);
-                _activity.RunOnUiThread(() =>
-                {
-                    _sandboxRunBtn.Enabled = true;
-                    RefreshSandboxUi();
-                    var outText = string.IsNullOrEmpty(entry.Output.Text) ? "(无输出)" : entry.Output.Text.TrimEnd();
-                    _sandboxOutput.Text = $"[state={entry.State}, exit={entry.ExitCode?.ToString() ?? "-"}]\n{outText}";
-                });
-            }
-            catch (Exception ex)
+        // UI 线程捕获当前项目、会话与沙盒端口。
+        RefreshCodingUi();
+        var coding = _host.Agent.Coding;
+        var port = _host.Agent.Sandbox;
+        var project = _host.Agent.Project;
+        var projectId = project?.Id ?? port?.ProjectId;
+        var sessionId = _host.Agent.SessionId;
+        if (coding is null || port is null || string.IsNullOrEmpty(projectId)
+            || !string.Equals(coding.ProjectId, projectId, StringComparison.Ordinal)
+            || !string.Equals(port.ProjectId, projectId, StringComparison.Ordinal))
+        {
+            _sandboxOutput.Text = "请先打开或新建会话/项目，再运行项目沙盒命令。";
+            _sandboxOutput.SetTextColor(_ui.Colors.DangerText);
+            return;
+        }
+        if (coding.Mode == SandboxMode.Plan)
+        {
+            _sandboxOutput.Text = "规划模式（Plan）禁止运行沙箱命令；请先切换模式。";
+            _sandboxOutput.SetTextColor(_ui.Colors.DangerText);
+            return;
+        }
+
+        var contextVersion = _workspaceContextVersion;
+        var cts = new CancellationTokenSource();
+        _sandboxRunCts?.Dispose();
+        _sandboxRunCts = cts;
+        _sandboxRunning = true;
+        var projectLabel = string.IsNullOrWhiteSpace(project?.Name) ? "当前项目" : project!.Name;
+        _sandboxOutput.Text = $"正在项目沙盒中执行（{projectLabel}）…";
+        _sandboxOutput.SetTextColor(_ui.Colors.Muted);
+        RefreshSandboxUi();
+        try
+        {
+            var entry = await coding.RunManualAsync(cmdText, cts.Token);
+            if (!IsActivityAlive()) return;
+            if (!IsWorkspaceContextCurrent(contextVersion, projectId, sessionId))
             {
-                _activity.RunOnUiThread(() =>
-                {
-                    _sandboxRunBtn.Enabled = true;
-                    RefreshSandboxUi();
-                    _sandboxOutput.Text = $"执行失败：{ex.Message}";
-                });
+                ShowStaleSandboxResult();
+                return;
             }
-        });
+            var outText = string.IsNullOrEmpty(entry.Output.Text) ? "(无输出)" : entry.Output.Text.TrimEnd();
+            var detail = entry.Error is null ? "" : $", error={entry.Error}";
+            _sandboxOutput.Text = $"[state={entry.State}, exit={entry.ExitCode?.ToString() ?? "-"}, cleanup={entry.Cleanup}{detail}]\n{outText}";
+            _sandboxOutput.SetTextColor(entry.State == "exited" && entry.ExitCode == 0 && entry.Error is null
+                ? _ui.Colors.Mint : _ui.Colors.Ink);
+        }
+        catch (OperationCanceledException)
+        {
+            if (!IsActivityAlive()) return;
+            if (!IsWorkspaceContextCurrent(contextVersion, projectId, sessionId))
+            {
+                ShowStaleSandboxResult();
+                return;
+            }
+            _sandboxOutput.Text = "沙盒命令已取消。";
+            _sandboxOutput.SetTextColor(_ui.Colors.Muted);
+        }
+        catch (Exception ex)
+        {
+            if (!IsActivityAlive()) return;
+            if (!IsWorkspaceContextCurrent(contextVersion, projectId, sessionId))
+            {
+                ShowStaleSandboxResult();
+                return;
+            }
+            _sandboxOutput.Text = "执行失败：" + CodingFriendlyError(ex);
+            _sandboxOutput.SetTextColor(_ui.Colors.DangerText);
+        }
+        finally
+        {
+            if (ReferenceEquals(_sandboxRunCts, cts))
+            {
+                _sandboxRunCts = null;
+                _sandboxRunning = false;
+            }
+            cts.Dispose();
+            if (IsActivityAlive()) RefreshSandboxUi();
+        }
     }
 
     private void RefreshSupervisionUi()

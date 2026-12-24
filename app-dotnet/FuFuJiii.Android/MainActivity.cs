@@ -210,6 +210,7 @@ public sealed partial class MainActivity : Activity
         Agent.Turn.Changed -= QueueRender;
         Agent.Approvals.Changed -= QueueRender;
         Remote.Changed -= QueueRender;
+        _workspace?.Detach();
         DismissRemoteDialog();
         DismissApproval();
         Agent.ViewVisible(false);
@@ -360,6 +361,7 @@ public sealed partial class MainActivity : Activity
         }
 
         AddPromptChip("把「明早读书」设为本机监督规则", FuFuJiiiOfflineDemoModel.DemoSupervisionPrompt);
+        AddPromptChip("新建项目示例文件并回读", FuFuJiiiOfflineDemoModel.DemoProjectPrompt);
         AddPromptChip("检查沙盒并用 Python 计算 6*7", FuFuJiiiOfflineDemoModel.DemoSandboxPrompt);
         AddPromptChip("查看设备权限、今日使用、Momentum 与 Shizuku", FuFuJiiiOfflineDemoModel.DemoDevicePrompt);
         AddPromptChip("查看定时提醒", "/reminders");

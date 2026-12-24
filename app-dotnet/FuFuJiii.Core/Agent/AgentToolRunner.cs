@@ -68,6 +68,7 @@ public sealed class AgentToolRunner
         if (def.Risk is AgentToolRisk.Read or AgentToolRisk.Draft)
         {
             var res = await ExecuteReadOrDraftAsync(call, ct).ConfigureAwait(false);
+            ProgressGuard.Observe(call, res);
             return new ToolStepOutcome(null, res);
         }
 
@@ -275,7 +276,7 @@ public sealed class AgentToolRunner
                     var argv = ((IEnumerable<object?>)proposal.Arguments["argv"]!).Cast<string>().ToList();
                     var cwd = (string)proposal.Arguments["cwd"]!;
                     var timeoutMs = Convert.ToInt64(proposal.Arguments["timeoutMs"]!);
-                    var execId = Guid.NewGuid().ToString();
+                    var execId = proposal.ProposalId;
                     var entry = await _ports.Sandbox.ExecuteAsync(execId, argv, cwd, timeoutMs, ct).ConfigureAwait(false);
                     var modelOutput = FuFuJiiiText.Utf8Prefix(entry.Output.Text, MaxSandboxModelOutputBytes);
                     var modelTruncated = entry.Output.Truncated || modelOutput.Length < entry.Output.Text.Length;
@@ -294,7 +295,7 @@ public sealed class AgentToolRunner
                     {
                         ["fullOutput"] = entry.Output.Text,
                     };
-                    var ok = entry.State == "exited" && entry.ExitCode == 0;
+                    var ok = entry.State == "exited" && entry.ExitCode == 0 && entry.Error is null;
                     var summary = ok
                         ? "沙盒命令执行完成（退出码 0）。"
                         : $"沙盒命令结束：状态={entry.State}，退出码={entry.ExitCode?.ToString() ?? "无"}。";
@@ -312,7 +313,7 @@ public sealed class AgentToolRunner
                     var ruleId = (string)proposal.Arguments["ruleId"]!;
                     int? minutes = proposal.Arguments.TryGetValue("minutes", out var mObj) && mObj is not null
                         ? Convert.ToInt32(mObj) : null;
-                    var fb = await _ports.Supervision.ApplyFeedbackAsync(Guid.NewGuid().ToString(), action, ruleId, minutes, ct).ConfigureAwait(false);
+                    var fb = await _ports.Supervision.ApplyFeedbackAsync(proposal.ProposalId, action, ruleId, minutes, ct).ConfigureAwait(false);
                     return Ok(call, $"已对规则 {ruleId} 应用反馈 {action}。", fb.ToMap());
                 }
                 case "supervision.set_enabled":
@@ -333,7 +334,7 @@ public sealed class AgentToolRunner
                     var ruleText = (string)proposal.Arguments["ruleText"]!;
                     var verification = (string)proposal.Arguments["verification"]!;
                     var linked = ((IEnumerable<object?>)proposal.Arguments["linkedRuleIds"]!).Cast<string>().ToList();
-                    var item = await _ports.Momentum.CreateCommitmentAsync(Guid.NewGuid().ToString(), title, ruleText, verification, linked, ct).ConfigureAwait(false);
+                    var item = await _ports.Momentum.CreateCommitmentAsync(proposal.ProposalId, title, ruleText, verification, linked, ct).ConfigureAwait(false);
                     return Ok(call, $"已创建承诺「{item.Title}」。", item.ToMap());
                 }
                 case "momentum.raise_verdict":
@@ -341,7 +342,7 @@ public sealed class AgentToolRunner
                     var commitmentId = (string)proposal.Arguments["commitmentId"]!;
                     var source = (string)proposal.Arguments["source"]!;
                     var evidence = ((IEnumerable<object?>)proposal.Arguments["evidenceIds"]!).Cast<string>().ToList();
-                    var pv = await _ports.Momentum.RaiseVerdictAsync(Guid.NewGuid().ToString(), commitmentId, source, evidence, ct).ConfigureAwait(false);
+                    var pv = await _ports.Momentum.RaiseVerdictAsync(proposal.ProposalId, commitmentId, source, evidence, ct).ConfigureAwait(false);
                     return Ok(call, $"已发起待判决项 {pv.Id}。", pv.ToMap());
                 }
                 case "momentum.decide_verdict":
@@ -350,13 +351,13 @@ public sealed class AgentToolRunner
                     var outcome = (string)proposal.Arguments["outcome"]!;
                     var precId = proposal.Arguments.TryGetValue("precedentId", out var pid) ? pid as string : null;
                     var precDesc = proposal.Arguments.TryGetValue("precedentDescription", out var pd) ? pd as string : null;
-                    var verdict = await _ports.Momentum.DecideVerdictAsync(Guid.NewGuid().ToString(), pendingId, outcome, precId, precDesc, ct).ConfigureAwait(false);
+                    var verdict = await _ports.Momentum.DecideVerdictAsync(proposal.ProposalId, pendingId, outcome, precId, precDesc, ct).ConfigureAwait(false);
                     return Ok(call, outcome == "violation" ? "已裁决为违规并归档承诺。" : "已确立永久判例并保留承诺。", verdict.ToMap());
                 }
                 case "momentum.archive_commitment":
                 {
                     var commitmentId = (string)proposal.Arguments["commitmentId"]!;
-                    var item = await _ports.Momentum.ArchiveCommitmentAsync(Guid.NewGuid().ToString(), commitmentId, ct).ConfigureAwait(false);
+                    var item = await _ports.Momentum.ArchiveCommitmentAsync(proposal.ProposalId, commitmentId, ct).ConfigureAwait(false);
                     return Ok(call, $"已归档承诺「{item.Title}」。", item.ToMap());
                 }
                 case "permission.open":
@@ -427,7 +428,7 @@ public sealed class AgentToolRunner
 
     private static string DescribeProposal(AgentToolCall call) => call.ToolName switch
     {
-        "sandbox.install" => "安装并校验本机 Alpine + Python 3.12 沙盒运行时",
+        "sandbox.install" => "下载并校验本机 Debian ARM64 运行时。下载量约 136 MiB，安装还需要额外可用空间。",
         "sandbox.execute" => $"在沙盒执行命令：{string.Join(' ', ((IEnumerable<object?>)call.Arguments["argv"]!).Cast<string>())}",
         "supervision.commit_draft" => $"保存 {((IEnumerable<object?>)call.Arguments["rules"]!).Count()} 条监督规则到本机",
         "supervision.apply_feedback" => $"对规则 {call.Arguments["ruleId"]} 执行 {call.Arguments["action"]}",

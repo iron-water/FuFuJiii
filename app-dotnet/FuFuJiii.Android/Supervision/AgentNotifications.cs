@@ -67,7 +67,7 @@ internal sealed class AgentNotifications(Context context, AndroidAppHost host)
                     .SetContentIntent(OpenChat())
                     .AddAction(Decision(proposal, false));
                 // Opening Android permission settings requires a visible activity.
-                notification.AddAction(proposal.Risk == AgentToolRisk.Permission
+                notification.AddAction(proposal.ReviewDetails is not null || proposal.Risk == AgentToolRisk.Permission
                     ? new Notification.Action.Builder(null, "打开确认", OpenChat()).Build()
                     : Decision(proposal, true));
                 _manager.Notify(ApprovalId, notification.Build());
@@ -108,7 +108,7 @@ public sealed class AgentDecisionReceiver : BroadcastReceiver
         var proposal = inbox.Pending;
         if (proposal is null || proposal.ProposalId != id) return;
         var approve = intent.Action == Approve;
-        if (approve && (proposal.Risk == AgentToolRisk.Permission ||
+        if (approve && (proposal.ReviewDetails is not null || proposal.Risk == AgentToolRisk.Permission ||
             (context.GetSystemService(Context.KeyguardService) as KeyguardManager)?.IsDeviceLocked != false)) return;
         inbox.Decide(id, approve ? ProposalDecision.Approved : ProposalDecision.Rejected);
     }

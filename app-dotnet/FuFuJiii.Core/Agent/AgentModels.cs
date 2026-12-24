@@ -34,6 +34,9 @@ public sealed record AgentActionProposal(
     long CreatedAtMs,
     long ExpiresAtMs)
 {
+    // Only the foreground review dialog can show full project arguments. Never include them in notifications.
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? ReviewDetails { get; init; }
     public bool RequiresConfirmation => Risk is AgentToolRisk.Write or AgentToolRisk.Permission;
 }
 
@@ -70,16 +73,31 @@ public sealed class AgentProgressGuard
 
     private readonly Dictionary<string, int> _counts = new(StringComparer.Ordinal);
     private readonly Queue<string> _order = new();
+    private readonly Dictionary<string, string> _receipts = new(StringComparer.Ordinal);
+
+    private static string Signature(string toolName, IReadOnlyDictionary<string, object?> arguments) =>
+        toolName + ":" + FuFuJiiiJson.Canonical(arguments);
+
+    public void Observe(AgentToolCall call, AgentToolResult result)
+    {
+        var key = Signature(call.ToolName, call.Arguments);
+        if (!_counts.ContainsKey(key)) return;
+        // Never retain local-only material. A changed observation resets the consecutive no-progress count.
+        var receipt = FuFuJiiiJson.Canonical(new { result.Ok, result.ErrorCode, result.Status, result.Facts });
+        if (_receipts.TryGetValue(key, out var old) && old != receipt) _counts[key] = 1;
+        _receipts[key] = receipt;
+    }
 
     public void RecordOrThrow(string toolName, IReadOnlyDictionary<string, object?> arguments)
     {
-        var sig = toolName + ":" + FuFuJiiiJson.Canonical(arguments);
+        var sig = Signature(toolName, arguments);
         if (!_counts.TryGetValue(sig, out var count))
         {
             while (_counts.Count >= EntryLimit && _order.Count > 0)
             {
                 var oldest = _order.Dequeue();
                 _counts.Remove(oldest);
+                _receipts.Remove(oldest);
             }
             _order.Enqueue(sig);
             _counts[sig] = 1;
@@ -95,6 +113,7 @@ public sealed class AgentProgressGuard
     public void Reset()
     {
         _counts.Clear();
+        _receipts.Clear();
         _order.Clear();
     }
 }

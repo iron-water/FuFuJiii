@@ -18,10 +18,20 @@ public enum ProposalDecision
 public sealed class FuFuJiiiPureToolDispatcher(
     AgentToolRunner runner,
     Func<AgentActionProposal, CancellationToken, Task<ProposalDecision>> confirmProposal,
-    Action<AgentToolResult>? onResult = null) : IPureToolDispatcher
+    Action<AgentToolResult>? onResult = null,
+    ProjectCodingSession? coding = null) : IPureToolDispatcher
 {
     public async Task<PureToolResult> DispatchAsync(PureToolCall call, CancellationToken cancellationToken = default)
     {
+        if (coding is not null)
+        {
+            if (ProjectCodingSession.Handles(call.Name))
+                return await coding.DispatchAsync(call, cancellationToken).ConfigureAwait(false);
+            // Resume of an older tool batch cannot bypass this selection's permission mode.
+            if (call.Name == "sandbox.execute") return new(call.Id, false, "请改用项目工具 run_command。");
+            if (call.Name == "sandbox.install" && coding.Mode == SandboxMode.Plan)
+                return new(call.Id, false, "规划模式禁止安装运行时。");
+        }
         AgentToolCall parsed;
         try
         {
@@ -76,6 +86,9 @@ public sealed class FuFuJiiiAgentSession
 
     private readonly PureCSharpAgentEngine _engine;
     private readonly AgentToolRunner _runner;
+    private readonly IReadOnlyList<PureToolDefinition> _definitions;
+    private readonly string[] _names;
+    private readonly string _prompt;
     // Keep request construction and model replacement in the same critical section as the turn.
     private readonly SemaphoreSlim _turnGate = new(1, 1);
     private string _modelId;
@@ -99,7 +112,8 @@ public sealed class FuFuJiiiAgentSession
         string? sessionId = null,
         int maxIterations = 6,
         string? eventLogPath = null,
-        Func<string?, CancellationToken, Task<long?>>? contextLengthResolver = null)
+        Func<string?, CancellationToken, Task<long?>>? contextLengthResolver = null,
+        ProjectCodingSession? coding = null)
     {
         ArgumentNullException.ThrowIfNull(model);
         ArgumentException.ThrowIfNullOrWhiteSpace(modelId);
@@ -108,11 +122,20 @@ public sealed class FuFuJiiiAgentSession
         _runner = runner;
         _modelId = modelId;
         OnToolResult = onToolResult;
-        var dispatcher = new FuFuJiiiPureToolDispatcher(runner, confirmProposal, result => OnToolResult?.Invoke(result));
+        _definitions = coding is null ? runner.Registry.PureDefinitions : runner.Registry.PureDefinitions
+            .Where(d => d.Name != "sandbox.execute").Concat(ProjectCodingSession.Definitions).ToArray();
+        _names = _definitions.Select(d => d.Name).ToArray();
+        _prompt = coding is null ? SystemPrompt :
+            "你是本机助手。以实际工具回执为准，未知或失败必须说明，禁止披露通知正文、密钥或隐私数据。" +
+            "项目文件只使用 /workspace 或相对路径。run_command 只能在已安装的 Debian 环境中使用 sh 或 bash，最多 300 秒。" +
+            "项目操作遵守当前沙箱授权，手机系统变更始终由机主逐次确认。用用户使用的语言简洁答复。";
+        var dispatcher = new FuFuJiiiPureToolDispatcher(runner, confirmProposal, result => OnToolResult?.Invoke(result), coding);
         _engine = new PureCSharpAgentEngine(dispatcher, model, maxIterations: maxIterations)
         {
             ContextLengthResolver = contextLengthResolver,
+            Workspace = coding?.HasHistory == true ? coding : null,
         };
+        coding?.BindLog(_engine.Events);
 
         if (eventLogPath is not null)
         {
@@ -162,8 +185,8 @@ public sealed class FuFuJiiiAgentSession
             if (!_hasMessages) _hasMessages = _engine.GetState().MessageCount > 0;
             IReadOnlyList<PureAgentMessage> input = _hasMessages
                 ? [user]
-                : [new(PureAgentRole.System, SystemPrompt), user];
-            var request = new PureModelRequest(input, _runner.Registry.ToolNames, _modelId, _runner.Registry.PureDefinitions);
+                : [new(PureAgentRole.System, _prompt), user];
+            var request = new PureModelRequest(input, _names, _modelId, _definitions);
             // The kernel closes an interrupted tool batch from journal receipts before appending this input.
             return await _engine.RunObservedTurnAsync(request, callbacks, cancellationToken).ConfigureAwait(false);
         }
@@ -178,6 +201,7 @@ public sealed class FuFuJiiiAgentSession
 public sealed class FuFuJiiiOfflineDemoModel : IPureModelClient, IStreamingModelClient
 {
     public const string DemoSupervisionPrompt = "帮我把「明早读书」设为监督规则";
+    public const string DemoProjectPrompt = "在当前项目中新建一个示例文本文件并回读";
     public const string DemoSandboxPrompt = "检查本机沙盒状态并用 Python 算 6*7";
     public const string DemoDevicePrompt = "查看设备状态、今日屏幕使用与 Momentum 承诺";
 
@@ -216,6 +240,13 @@ public sealed class FuFuJiiiOfflineDemoModel : IPureModelClient, IStreamingModel
                 return PureModelResponse.FromToolCalls([new(Guid.NewGuid().ToString("N"), "supervision.commit_draft", args)]);
             }
 
+            if (text == DemoProjectPrompt && request.ToolNames.Contains("write_file"))
+            {
+                var path = "demo-" + Guid.NewGuid().ToString("N")[..12] + ".txt";
+                return PureModelResponse.FromToolCalls([new(Guid.NewGuid().ToString("N"), "write_file",
+                    JsonSerializer.Serialize(new { path, content = "Hello from the workspace!" }))]);
+            }
+
             if (text.Contains("沙盒", StringComparison.Ordinal) || text.Contains("Python", StringComparison.OrdinalIgnoreCase))
             {
                 return PureModelResponse.FromToolCalls([new(Guid.NewGuid().ToString("N"), "sandbox.status", "{}")]);
@@ -234,10 +265,23 @@ public sealed class FuFuJiiiOfflineDemoModel : IPureModelClient, IStreamingModel
         }
         else if (last.Role == PureAgentRole.Tool)
         {
+            if (request.Messages.LastOrDefault(m => m.Role == PureAgentRole.User)?.Content == DemoProjectPrompt &&
+                request.Messages.LastOrDefault(m => m.Role == PureAgentRole.Assistant)?.ToolCalls is [var previous] &&
+                previous.Id == last.ToolCallId && previous.Name is "write_file" or "read_file")
+            {
+                if (last.ToolIsError == true) return PureModelResponse.FromText("项目操作未完成，请查看工具回执。");
+                using var args = JsonDocument.Parse(previous.ArgumentsJson);
+                var path = args.RootElement.GetProperty("path").GetString();
+                if (previous.Name == "write_file")
+                    return PureModelResponse.FromToolCalls([new(Guid.NewGuid().ToString("N"), "read_file", JsonSerializer.Serialize(new { path }))]);
+                return PureModelResponse.FromText(last.Content.Contains("Hello from the workspace!", StringComparison.Ordinal)
+                    ? $"已写入并回读 {path}，文件内容一致。" : "回读内容与示例不符，请查看工具回执。");
+            }
             if (last.Content.Contains("\"sandbox.status\"", StringComparison.Ordinal))
             {
                 if (last.Content.Contains("\"state\":\"ready\"", StringComparison.Ordinal))
                 {
+                    if (request.ToolNames.Contains("run_command")) return DemoCodingCommand();
                     var execArgs = JsonSerializer.Serialize(new
                     {
                         argv = new[] { "/usr/bin/python3", "-c", "print(6*7)" },
@@ -254,6 +298,7 @@ public sealed class FuFuJiiiOfflineDemoModel : IPureModelClient, IStreamingModel
             if (last.Content.Contains("\"sandbox.install\"", StringComparison.Ordinal) &&
                 last.Content.Contains("\"ok\":true", StringComparison.Ordinal))
             {
+                if (request.ToolNames.Contains("run_command")) return DemoCodingCommand();
                 var execArgs = JsonSerializer.Serialize(new
                 {
                     argv = new[] { "/usr/bin/python3", "-c", "print(6*7)" },
@@ -278,7 +323,7 @@ public sealed class FuFuJiiiOfflineDemoModel : IPureModelClient, IStreamingModel
     {
         var toolMessages = messages.Reverse().TakeWhile(static m => m.Role == PureAgentRole.Tool).Reverse().ToList();
         if (toolMessages.Count == 0)
-            return "当前为离线验证模式（已接入全部 20 个 C# 本机工具）。你可以直接点上方示例测试监督规则、Linux/Python 沙盒或设备状态，或在设置页连接 OpenAI、Anthropic 或 Gemini 模型。";
+            return "当前为离线验证模式。可用首页示例测试项目文件、监督规则、Linux 沙盒和设备状态，也可在设置页连接模型。";
 
         var lines = new List<string> { "已完成本机工具回执汇总：" };
         foreach (var msg in toolMessages)
@@ -305,6 +350,9 @@ public sealed class FuFuJiiiOfflineDemoModel : IPureModelClient, IStreamingModel
         }
         return string.Join('\n', lines);
     }
+
+    private static PureModelResponse DemoCodingCommand() => PureModelResponse.FromToolCalls([
+        new(Guid.NewGuid().ToString("N"), "run_command", """{"command":"python3 -c 'print(6*7)'","timeout_seconds":15}""")]);
 
     private static IEnumerable<string> SplitChunks(string text, int size)
     {

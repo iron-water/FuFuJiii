@@ -6,7 +6,6 @@ using Android.OS;
 using Android.Systems;
 using Java.Lang;
 using FuFuJiii.Core.Sandbox;
-using Exception = System.Exception;
 
 namespace FuFuJiii.Android.Sandbox;
 
@@ -57,102 +56,55 @@ internal sealed class AndroidRuntimeInstaller : ISandboxRuntimeInstaller
                 throw new SandboxException("invalid_runtime_manifest");
         }
         var text = Encoding.UTF8.GetString(ms.ToArray());
-        return RuntimeManifest.Parse(text);
+        var manifest = RuntimeManifest.Parse(text);
+        if (manifest.SchemaVersion != 2) throw new SandboxException("invalid_runtime_manifest");
+        if ((int)Build.VERSION.SdkInt < manifest.MinSdk) throw new SandboxException("unsupported_sdk");
+        return manifest;
     }
 
     public string? FindInstalledRootfs(RuntimeManifest manifest)
     {
-        var destination = Path.Combine(_runtimeDir, manifest.Version);
-        var marker = Path.Combine(destination, ".complete");
-        var rootfs = Path.Combine(destination, "rootfs");
-        if (!File.Exists(marker) || !Directory.Exists(rootfs))
-            return null;
-        var info = new FileInfo(marker);
-        if (info.Length > 128)
-            return null;
-        var expected = manifest.ComputeFingerprint();
-        var actual = File.ReadAllText(marker, Encoding.ASCII).Trim();
-        if (!string.Equals(actual, expected, StringComparison.Ordinal))
-            return null;
-        try
-        {
-            VerifyBinaries(manifest);
-            return rootfs;
-        }
-        catch
-        {
-            return null;
-        }
+        var installed = RuntimePublication.Find(_runtimeDir, manifest);
+        if (installed is not null) VerifyBinaries(manifest);
+        return installed;
     }
 
-    public string Install(RuntimeManifest manifest)
+    // The legacy interface entry point has no probe callback. Never publish an untested rootfs.
+    string ISandboxRuntimeInstaller.Install(RuntimeManifest manifest) => throw new SandboxException("runtime_probe_required");
+
+    public string InstallVerified(RuntimeManifest manifest, Action<string> verify, CancellationToken cancellationToken)
     {
-        Directory.CreateDirectory(_runtimeDir);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (manifest.SchemaVersion != 2 || manifest.ComputeFingerprint() != LoadManifest().ComputeFingerprint())
+            throw new SandboxException("invalid_runtime_manifest");
         VerifyBinaries(manifest);
+        return RuntimePublication.InstallVerified(_runtimeDir, manifest, CheckStorage, Populate, verify, cancellationToken);
 
-        var fingerprint = manifest.ComputeFingerprint();
-        var destination = Path.Combine(_runtimeDir, manifest.Version);
-        var marker = Path.Combine(destination, ".complete");
-        var rootfs = Path.Combine(destination, "rootfs");
-        if (File.Exists(marker) && Directory.Exists(rootfs) &&
-            new FileInfo(marker).Length <= 128 &&
-            string.Equals(File.ReadAllText(marker, Encoding.ASCII).Trim(), fingerprint, StringComparison.Ordinal))
+        void CheckStorage()
         {
-            return rootfs;
-        }
-
-        if (Directory.Exists(destination) || File.Exists(destination))
-            throw new SandboxException("runtime_version_conflict");
-
-        long budget = manifest.Archives.Sum(static a => a.MaxBytes);
-        if (budget > 1024L * 1024 * 1024)
-            throw new SandboxException("runtime_too_large");
-
-        using (var stat = new StatFs(_runtimeDir))
-        {
-            if (stat.AvailableBytes < budget + 32L * 1024 * 1024)
+            using var stat = new StatFs(_runtimeDir);
+            if (stat.AvailableBytes < manifest.RequiredFreeBytes(stat.BlockSizeLong))
                 throw new SandboxException("insufficient_storage");
         }
 
-        var staging = Path.Combine(_runtimeDir, ".staging-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(staging);
-        try
+        void Populate(string root)
         {
-            var stagingRoot = Path.Combine(staging, "rootfs");
-            Directory.CreateDirectory(stagingRoot);
-
-            foreach (var archive in manifest.Archives)
+            using var downloader = new RuntimeLayerDownloader();
+            var extractor = new TarSafeExtractor(
+                chmod: static (path, mode) => Os.Chmod(path, mode & 0x1ff),
+                createSymlink: static (linkPath, target) => Os.Symlink(target, linkPath),
+                createHardlink: static (linkPath, existingPath) => Os.Link(existingPath, linkPath));
+            var scratch = Path.Combine(Path.GetDirectoryName(root)!, "layer.tgz");
+            foreach (var layer in manifest.Archives)
             {
-                string actualHash;
-                using (var hashStream = _context.Assets!.Open(archive.Asset))
-                    actualHash = ComputeSha256(hashStream, MaxCompressedBytes);
-                if (!string.Equals(actualHash, archive.Sha256, StringComparison.OrdinalIgnoreCase))
-                    throw new SandboxException("archive_hash_mismatch");
-
-                using var assetStream = _context.Assets!.Open(archive.Asset);
-                using var gzip = new GZipStream(assetStream, CompressionMode.Decompress);
-                var extractor = new TarSafeExtractor(
-                    chmod: static (path, mode) => Os.Chmod(path, mode & 0x1ff),
-                    createSymlink: static (linkPath, target) => Os.Symlink(target, linkPath),
-                    createHardlink: static (linkPath, existingPath) => Os.Link(existingPath, linkPath));
-                extractor.Extract(gzip, archive.MaxBytes, stagingRoot);
+                cancellationToken.ThrowIfCancellationRequested();
+                using var file = new FileStream(scratch, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None,
+                    65536, FileOptions.DeleteOnClose | FileOptions.SequentialScan);
+                downloader.DownloadAsync(layer, file, cancellationToken).GetAwaiter().GetResult();
+                using var gzip = new GZipStream(file, CompressionMode.Decompress, leaveOpen: true);
+                try { extractor.Extract(gzip, layer.MaxBytes, root, layer.MaxEntries, cancellationToken, debianLayer: true); }
+                catch (InvalidDataException) { throw new SandboxException("archive_invalid_entry"); }
             }
-
-            var stagingMarker = Path.Combine(staging, ".complete");
-            using (var fs = new FileStream(stagingMarker, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                var bytes = Encoding.ASCII.GetBytes(fingerprint);
-                fs.Write(bytes, 0, bytes.Length);
-                fs.Flush(flushToDisk: true);
-            }
-
-            Directory.Move(staging, destination);
-            return Path.Combine(destination, "rootfs");
-        }
-        finally
-        {
-            if (Directory.Exists(staging))
-                DeleteTreeNoFollow(staging);
         }
     }
 
@@ -173,8 +125,22 @@ internal sealed class AndroidRuntimeInstaller : ISandboxRuntimeInstaller
                 throw new SandboxException("binary_hash_mismatch", $"SHA-256 mismatch for {bin.Name}");
         }
 
-        if (!File.Exists(Path.Combine(_nativeDir, "libfufujiii_sandbox_exec.so")))
-            throw new SandboxException("missing_launcher");
+        VerifyLauncher();
+    }
+
+    public string VerifyLauncher()
+    {
+        var launcher = Path.Combine(_nativeDir, "libfufujiii_sandbox_exec.so");
+        if (!File.Exists(launcher)) throw new SandboxException("missing_launcher");
+        using var stream = _context.Assets!.Open("sandbox/launcher.sha256");
+        var bytes = new byte[128];
+        var count = stream.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
+        var expected = Encoding.ASCII.GetString(bytes, 0, count).Trim();
+        using var binary = File.OpenRead(launcher);
+        if (count == bytes.Length || expected.Length != 64 ||
+            !string.Equals(expected, ComputeSha256(binary, MaxCompressedBytes), StringComparison.OrdinalIgnoreCase))
+            throw new SandboxException("launcher_hash_mismatch");
+        return launcher;
     }
 
     private static string ComputeSha256(Stream stream, long maxBytes)
@@ -192,48 +158,45 @@ internal sealed class AndroidRuntimeInstaller : ISandboxRuntimeInstaller
         }
         return Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
     }
-
-    private static void DeleteTreeNoFollow(string path)
-    {
-        try
-        {
-            var st = Os.Lstat(path);
-            if (st is not null && (st.StMode & OsConstants.SIfmt) == OsConstants.SIfdir)
-            {
-                foreach (var entry in Directory.EnumerateFileSystemEntries(path))
-                    DeleteTreeNoFollow(entry);
-                Directory.Delete(path, recursive: false);
-            }
-            else
-            {
-                Os.Remove(path);
-            }
-        }
-        catch
-        {
-        }
-    }
 }
 
-internal sealed class AndroidSandboxProcessRunner(string nativeDir, string temporaryDir) : ISandboxProcessRunner
+internal sealed class AndroidSandboxProcessRunner(string nativeDir, string temporaryDir, AndroidRuntimeInstaller installer) : ISandboxProcessRunner
 {
     public ISandboxProcessHandle Start(SandboxLaunchSpec spec)
     {
-        Directory.CreateDirectory(temporaryDir);
+        var launcher = installer.VerifyLauncher();
+        var taskDir = RuntimePublication.CreateTaskDirectory(temporaryDir);
+        try
+        {
+            return StartProcess(spec, launcher, taskDir);
+        }
+        catch
+        {
+            if (Directory.Exists(taskDir)) RuntimePublication.DeleteScratch(taskDir);
+            throw;
+        }
+    }
+
+    private ISandboxProcessHandle StartProcess(SandboxLaunchSpec spec, string launcher, string taskDir)
+    {
+        // Keep guest /tmp separate from PRoot's own loader scratch files.
+        var guestTmp = Directory.CreateDirectory(Path.Combine(taskDir, "tmp")).FullName;
         var command = new List<string>
         {
-            Path.Combine(nativeDir, "libfufujiii_sandbox_exec.so"),
+            launcher,
             (spec.TimeoutMs + 1000).ToString(),
             Path.Combine(nativeDir, "libproot.so"),
             "--kill-on-exit",
             "-r", spec.RootfsPath,
+            "-b", "/dev/null", "-b", "/dev/zero", "-b", "/dev/random", "-b", "/dev/urandom",
+            "-b", $"{guestTmp}:/tmp",
             "-b", $"{spec.WorkspacePath}:/workspace",
             "-w", spec.Cwd == "." ? "/workspace" : $"/workspace/{spec.Cwd}",
         };
         command.AddRange(spec.Argv);
 
         var builder = new ProcessBuilder(command)!
-            .Directory(new Java.IO.File(temporaryDir))
+            .Directory(new Java.IO.File(taskDir))
             !.RedirectErrorStream(true)!;
         var env = builder.Environment()!;
         env.Clear();
@@ -245,25 +208,27 @@ internal sealed class AndroidSandboxProcessRunner(string nativeDir, string tempo
         env["TERM"] = "dumb";
         env["LD_LIBRARY_PATH"] = nativeDir;
         env["PROOT_LOADER"] = Path.Combine(nativeDir, "libproot-loader.so");
-        env["PROOT_TMP_DIR"] = temporaryDir;
+        env["PROOT_TMP_DIR"] = taskDir;
 
         var process = builder.Start() ?? throw new SandboxException("spawn_failed");
-        return new AndroidSandboxProcessHandle(process);
+        return new AndroidSandboxProcessHandle(process, taskDir);
     }
 }
 
 internal sealed class AndroidSandboxProcessHandle : ISandboxProcessHandle
 {
     private readonly Java.Lang.Process _process;
+    private readonly string _taskDir;
     private readonly Task _drainTask;
     private int _cancelled;
     private volatile bool _drainFailed;
 
     public BoundedOutput Output { get; } = new();
 
-    public AndroidSandboxProcessHandle(Java.Lang.Process process)
+    public AndroidSandboxProcessHandle(Java.Lang.Process process, string taskDir)
     {
         _process = process;
+        _taskDir = taskDir;
         _drainTask = Task.Run(DrainLoop);
     }
 
@@ -310,6 +275,8 @@ internal sealed class AndroidSandboxProcessHandle : ISandboxProcessHandle
             finally
             {
                 try { _process.OutputStream?.Close(); } catch { }
+                try { RuntimePublication.DeleteScratch(_taskDir); }
+                catch { _drainFailed = true; }
             }
             return (code, _drainFailed);
         });

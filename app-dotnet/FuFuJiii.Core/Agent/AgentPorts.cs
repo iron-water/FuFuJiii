@@ -172,7 +172,8 @@ public sealed class ManagerSandboxPort : IAgentSandboxPort
     }
 
     public Task<SandboxStatus> GetStatusAsync(CancellationToken ct = default) => Task.FromResult(_manager.GetStatus());
-    public Task<SandboxStatus> InstallAsync(CancellationToken ct = default) => Task.Run(_manager.InstallRuntime, ct);
+    public string WorkspaceRoot => _manager.GetWorkspaceRoot(ProjectId);
+    public Task<SandboxStatus> InstallAsync(CancellationToken ct = default) => Task.Run(() => _manager.InstallRuntime(ct), ct);
 
     public async Task<LedgerEntry> ExecuteAsync(string executionId, IReadOnlyList<string> argv, string cwd, long timeoutMs, CancellationToken ct = default)
     {

@@ -2,227 +2,185 @@ using System.Formats.Tar;
 
 namespace FuFuJiii.Core.Sandbox;
 
-/// <summary>
-/// Safe tar extractor for Alpine/Python rootfs archives.
-/// Enforces total byte budget, entry count cap, blocks path traversal, absolute paths,
-/// device/FIFO nodes, escaping symlinks/hardlinks, and applies POSIX modes via host callback.
-/// </summary>
-public sealed class TarSafeExtractor
+/// <summary>Extracts verified runtime layers in a private, unpublished directory.</summary>
+public sealed class TarSafeExtractor(
+    Action<string, int>? chmod = null,
+    Action<string, string>? createSymlink = null,
+    Action<string, string>? createHardlink = null)
 {
     public const int MaxEntries = 32_768;
-    private readonly Action<string, int> _chmod;
-    private readonly Action<string, string>? _createSymlink;
-    private readonly Action<string, string>? _createHardlink;
 
-    public TarSafeExtractor(
-        Action<string, int>? chmod = null,
-        Action<string, string>? createSymlink = null,
-        Action<string, string>? createHardlink = null)
+    public void Extract(Stream tarStream, long maxTotalBytes, string destinationRoot,
+        int maxEntries = MaxEntries, CancellationToken cancellationToken = default, bool debianLayer = false)
     {
-        _chmod = chmod ?? (static (_, _) => { });
-        _createSymlink = createSymlink;
-        _createHardlink = createHardlink;
-    }
-
-    public void Extract(Stream tarStream, long maxTotalBytes, string destinationRoot)
-    {
-        var rootFull = Path.GetFullPath(destinationRoot);
-        Directory.CreateDirectory(rootFull);
-        var rootPrefix = EnsureTrailingSeparator(rootFull);
-
-        long writtenBytes = 0;
-        var entryCount = 0;
-        var dirModes = new List<(string Path, int Mode)>();
-
-        using var reader = new TarReader(tarStream, leaveOpen: true);
-        TarEntry? entry;
-        while ((entry = reader.GetNextEntry(copyData: false)) is not null)
+        if (maxTotalBytes <= 0 || maxEntries is < 1 or > MaxEntries)
+            throw new SandboxException("archive_budget_exceeded");
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(destinationRoot));
+        RejectLink(root);
+        Directory.CreateDirectory(root);
+        var dirs = new List<(string Path, int Mode)>();
+        var files = new HashSet<string>(StringComparer.Ordinal);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        long remaining = maxTotalBytes;
+        var buffer = new byte[65536];
+        var count = 0;
+        // v1 caps regular payload. v2 also caps all decompressed metadata, padding and trailing bytes.
+        using var limited = new LimitedStream(tarStream, debianLayer ? maxTotalBytes : long.MaxValue, cancellationToken);
+        using var reader = new TarReader(limited, leaveOpen: true);
+        while (reader.GetNextEntry(copyData: false) is { } entry)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (++count > maxEntries)
+                throw new SandboxException("archive_too_many_entries");
             if (entry.EntryType is TarEntryType.GlobalExtendedAttributes or TarEntryType.ExtendedAttributes)
                 continue;
-
-            entryCount++;
-            if (entryCount > MaxEntries)
-                throw new SandboxException("archive_too_many_entries");
-
-            var normalized = NormalizeRelativePath(entry.Name);
-            if (normalized is null)
-            {
-                if (entry.EntryType == TarEntryType.Directory && IsRootDirName(entry.Name))
-                    continue;
-                throw new SandboxException("archive_unsafe_path");
-            }
-
-            var targetPath = ResolveInsideRoot(rootFull, rootPrefix, normalized);
-            var parentDir = Path.GetDirectoryName(targetPath);
-            if (!string.IsNullOrEmpty(parentDir))
-                EnsureNoSymlinkAncestor(rootFull, parentDir);
-
+            if (entry.EntryType == TarEntryType.Directory && entry.Name is "." or "./")
+                continue;
+            var name = Normalize(entry.Name, debianLayer) ?? throw new SandboxException("archive_unsafe_path");
+            if (!seen.Add(name) || Path.GetFileName(name).StartsWith(".wh.", StringComparison.Ordinal))
+                throw new SandboxException("archive_unsupported_entry_type");
+            var path = Resolve(root, name);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             var mode = (int)entry.Mode & 0x1ff;
             switch (entry.EntryType)
             {
                 case TarEntryType.Directory:
-                    Directory.CreateDirectory(targetPath);
-                    dirModes.Add((targetPath, mode == 0 ? 0x1ed : mode));
+                    Directory.CreateDirectory(path);
+                    dirs.Add((path, mode == 0 ? 0x1ed : mode));
                     break;
-
                 case TarEntryType.RegularFile:
                 case TarEntryType.V7RegularFile:
-                    if (entry.Length < 0)
-                        throw new SandboxException("archive_invalid_entry");
-                    if (writtenBytes + entry.Length > maxTotalBytes)
+                    if (entry.Length < 0 || entry.Length > remaining)
                         throw new SandboxException("archive_budget_exceeded");
-                    if (!string.IsNullOrEmpty(parentDir))
-                        Directory.CreateDirectory(parentDir);
-                    if (File.Exists(targetPath))
-                        File.Delete(targetPath);
-                    using (var output = new FileStream(targetPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    // Replace the directory entry, never write through an old layer's hardlink.
+                    if (File.Exists(path)) File.Delete(path);
+                    using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     {
-                        if (entry.DataStream is not null)
+                        for (var left = entry.Length; left > 0;)
                         {
-                            var buffer = new byte[65536];
-                            long entryCopied = 0;
-                            int n;
-                            while ((n = entry.DataStream.Read(buffer, 0, buffer.Length)) > 0)
-                            {
-                                entryCopied += n;
-                                writtenBytes += n;
-                                if (writtenBytes > maxTotalBytes || entryCopied > entry.Length)
-                                    throw new SandboxException("archive_budget_exceeded");
-                                output.Write(buffer, 0, n);
-                            }
+                            var n = entry.DataStream?.Read(buffer, 0, (int)Math.Min(left, buffer.Length)) ?? 0;
+                            if (n == 0) throw new SandboxException("archive_truncated");
+                            output.Write(buffer, 0, n);
+                            left -= n;
                         }
                     }
-                    _chmod(targetPath, mode == 0 ? 0x1a4 : mode);
+                    remaining -= entry.Length;
+                    files.Add(name);
+                    chmod?.Invoke(path, mode == 0 ? 0x1a4 : mode);
                     break;
-
                 case TarEntryType.SymbolicLink:
-                    var linkTarget = entry.LinkName ?? string.Empty;
-                    ValidateSymlinkTarget(normalized, linkTarget);
-                    if (!string.IsNullOrEmpty(parentDir))
-                        Directory.CreateDirectory(parentDir);
-                    if (File.Exists(targetPath))
-                        File.Delete(targetPath);
-                    if (_createSymlink is not null)
-                        _createSymlink(targetPath, linkTarget);
-                    else
-                        File.CreateSymbolicLink(targetPath, linkTarget);
+                    var target = RelativeTarget(name, entry.LinkName);
+                    if (createSymlink is null) File.CreateSymbolicLink(path, target);
+                    else createSymlink(path, target);
                     break;
-
                 case TarEntryType.HardLink:
-                    var hardTargetRel = NormalizeRelativePath(entry.LinkName ?? string.Empty)
-                        ?? throw new SandboxException("archive_unsafe_link");
-                    var hardTargetPath = ResolveInsideRoot(rootFull, rootPrefix, hardTargetRel);
-                    if (!File.Exists(hardTargetPath))
+                    var source = Normalize(entry.LinkName, debianLayer);
+                    if (source is null || !files.Contains(source))
                         throw new SandboxException("archive_unsafe_link");
-                    if (!string.IsNullOrEmpty(parentDir))
-                        Directory.CreateDirectory(parentDir);
-                    if (File.Exists(targetPath))
-                        File.Delete(targetPath);
-                    if (_createHardlink is not null)
-                        _createHardlink(targetPath, hardTargetPath);
-                    else
-                        File.Copy(hardTargetPath, targetPath, overwrite: true);
+                    var existing = Resolve(root, source);
+                    if (createHardlink is null)
+                    {
+                        remaining -= new FileInfo(existing).Length;
+                        if (remaining < 0) throw new SandboxException("archive_budget_exceeded");
+                        File.Copy(existing, path, overwrite: false);
+                    }
+                    else createHardlink(path, existing);
+                    files.Add(name);
                     break;
-
                 default:
                     throw new SandboxException("archive_unsupported_entry_type");
             }
         }
-
-        for (var i = dirModes.Count - 1; i >= 0; i--)
-            _chmod(dirModes[i].Path, dirModes[i].Mode);
+        if (debianLayer)
+        {
+            if (count == 0) throw new SandboxException("archive_truncated");
+            while (limited.Read(buffer, 0, buffer.Length) > 0) { }
+        }
+        for (var i = dirs.Count - 1; i >= 0; --i)
+            chmod?.Invoke(dirs[i].Path, dirs[i].Mode);
     }
 
-    public static string? NormalizeRelativePath(string raw)
+    public static string? NormalizeRelativePath(string raw) => Normalize(raw, false);
+
+    private static string? Normalize(string raw, bool debian)
     {
-        if (string.IsNullOrEmpty(raw) || raw.Length > 1024)
-            return null;
-        if (raw.Contains('\0') || raw.Contains('\\') || raw.Contains(':'))
-            return null;
-        if (raw.StartsWith('/'))
-            return null;
-
-        var trimmed = raw;
-        while (trimmed.StartsWith("./", StringComparison.Ordinal))
-            trimmed = trimmed[2..];
-        trimmed = trimmed.TrimEnd('/');
-        if (trimmed.Length == 0 || trimmed == ".")
-            return null;
-
-        var segments = trimmed.Split('/');
-        foreach (var seg in segments)
-        {
-            if (seg.Length == 0 || seg is "." or "..")
-                return null;
-            if (seg.Any(static c => c < 0x20 || c == 0x7f))
-                return null;
-        }
-        return string.Join('/', segments);
+        if (string.IsNullOrEmpty(raw) || raw.Length > 1024 || raw.StartsWith('/') || raw.Contains('\\') ||
+            raw.Any(static c => c < 0x20 || c == 0x7f)) return null;
+        while (raw.StartsWith("./", StringComparison.Ordinal)) raw = raw[2..];
+        var name = raw.TrimEnd('/');
+        var parts = name.Split('/');
+        // dpkg uses :arm64 suffixes. Never allow a drive, NTFS stream or first-component scheme.
+        if (name.Contains(':') && (!debian || OperatingSystem.IsWindows() || parts[0].Contains(':'))) return null;
+        if (parts.Length > 64 || parts.Any(static p => p.Length is 0 or > 255 || p is "." or "..")) return null;
+        return name;
     }
 
-    public static void ValidateSymlinkTarget(string entryRelPath, string linkTarget)
+    public static void ValidateSymlinkTarget(string entryRelPath, string linkTarget) =>
+        _ = RelativeTarget(entryRelPath, linkTarget);
+
+    // Convert guest-absolute links to relative links. Fold any '..' before creation so
+    // an intermediate link cannot change how a later '..' is resolved by the host.
+    private static string RelativeTarget(string entry, string target)
     {
-        if (string.IsNullOrEmpty(linkTarget) || linkTarget.Length > 1024 ||
-            linkTarget.Contains('\0') || linkTarget.Contains('\\') ||
-            linkTarget.Any(static c => c < 0x20 || c == 0x7f))
+        if (string.IsNullOrEmpty(target) || target.Length > 1024 || target.Contains('\\') || target.Contains(':') ||
+            target.Any(static c => c < 0x20 || c == 0x7f)) throw new SandboxException("archive_unsafe_link");
+        var parent = entry.Split('/')[..^1];
+        List<string> parts = target.StartsWith('/') ? [] : [.. parent];
+        foreach (var part in target.Split('/'))
         {
-            throw new SandboxException("archive_unsafe_link");
+            if (part is "" or ".") continue;
+            if (part != "..") parts.Add(part);
+            else if (parts.Count > 0) parts.RemoveAt(parts.Count - 1);
+            else throw new SandboxException("archive_unsafe_link");
         }
-
-        var stack = new Stack<string>();
-        if (!linkTarget.StartsWith('/'))
-        {
-            var entrySegments = entryRelPath.Split('/');
-            for (var i = 0; i < entrySegments.Length - 1; i++)
-                stack.Push(entrySegments[i]);
-        }
-
-        foreach (var seg in linkTarget.Split('/'))
-        {
-            if (seg.Length == 0 || seg == ".")
-                continue;
-            if (seg == "..")
-            {
-                if (stack.Count == 0)
-                    throw new SandboxException("archive_unsafe_link");
-                stack.Pop();
-            }
-            else
-            {
-                stack.Push(seg);
-            }
-        }
+        var common = 0;
+        while (common < parent.Length && common < parts.Count && parent[common] == parts[common]) ++common;
+        var result = string.Join('/', Enumerable.Repeat("..", parent.Length - common).Concat(parts.Skip(common)));
+        return result.Length == 0 ? "." : result;
     }
 
-    private static bool IsRootDirName(string name) => name is "." or "./";
-
-    private static string ResolveInsideRoot(string rootFull, string rootPrefix, string normalizedRel)
+    private static string Resolve(string root, string name)
     {
-        var combined = Path.GetFullPath(Path.Combine(rootFull, normalizedRel.Replace('/', Path.DirectorySeparatorChar)));
-        if (!combined.StartsWith(rootPrefix, StringComparison.Ordinal))
-            throw new SandboxException("archive_unsafe_path");
-        return combined;
-    }
-
-    private static void EnsureNoSymlinkAncestor(string rootFull, string dirPath)
-    {
-        var current = Path.GetFullPath(dirPath);
-        while (!string.Equals(current, rootFull, StringComparison.Ordinal))
+        var path = root;
+        foreach (var part in name.Split('/'))
         {
-            if (Directory.Exists(current))
-            {
-                var attrs = File.GetAttributes(current);
-                if ((attrs & FileAttributes.ReparsePoint) != 0)
-                    throw new SandboxException("archive_unsafe_symlink_ancestor");
-            }
-            var parent = Path.GetDirectoryName(current);
-            if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.Ordinal))
-                break;
-            current = parent;
+            path = Path.Combine(path, part);
+            RejectLink(path);
         }
+        return path;
     }
 
-    private static string EnsureTrailingSeparator(string path) =>
-        path.EndsWith(Path.DirectorySeparatorChar) ? path : path + Path.DirectorySeparatorChar;
+    private static void RejectLink(string path)
+    {
+        try
+        {
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                throw new SandboxException("archive_unsafe_symlink_ancestor");
+        }
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { }
+    }
+
+    private sealed class LimitedStream(Stream input, long limit, CancellationToken token) : Stream
+    {
+        private long _remaining = limit;
+        public override int Read(Span<byte> buffer)
+        {
+            token.ThrowIfCancellationRequested();
+            var n = input.Read(buffer);
+            if (n > _remaining) throw new SandboxException("archive_budget_exceeded");
+            _remaining -= n;
+            return n;
+        }
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void Flush() { }
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
 }

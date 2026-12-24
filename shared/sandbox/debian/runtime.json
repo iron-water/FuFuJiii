@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 2,
+  "version": "debian-13-trixie-scm-arm64-e41ad102f2f1",
+  "imageSha256": "e41ad102f2f1fa8900e967a03d1655dc70c82c40f938ba718ce599b2a96cd101",
+  "abi": "arm64-v8a",
+  "minSdk": 26,
+  "archives": [
+    {
+      "sha256": "9eeb2fc611872e0b9548f57d45db97ff33c103cc7aa489d2a5e9ff497a7a23c0",
+      "compressedBytes": 49868065,
+      "maxBytes": 184549376,
+      "maxEntries": 10000
+    },
+    {
+      "sha256": "6e2c2db761300f1c55dbcdd255d7f1b0675889d3a1f694f96b55ebe85d5c1278",
+      "compressedBytes": 25008775,
+      "maxBytes": 100663296,
+      "maxEntries": 5000
+    },
+    {
+      "sha256": "117cf2d9ddf0a3cf80855f0558d404992ce8466b932f30687c6f1c3c7bb36bad",
+      "compressedBytes": 67847012,
+      "maxBytes": 268435456,
+      "maxEntries": 16000
+    }
+  ],
+  "binaries": [
+    {"name": "libproot.so", "sha256": "aad737c5b546ee7471f133be90ef20f765aa98a303522557ceed3dff76605085"},
+    {"name": "libproot-loader.so", "sha256": "1da54355333cca3fb6ee10e3b82a24df24fb230c99241ce83809bf9e240609b5"},
+    {"name": "libtalloc.so", "sha256": "160d39bc0d7ed946f22310d1d6f20addda21b02b0972dffe929fe49951543941"},
+    {"name": "libandroid-shmem.so", "sha256": "84475798e07c8174dbbfaec70a827fdb02f19ffa69a589380c13e7507fd0e731"}
+  ],
+  "packages": [
+    "libc6=2.41-12+deb13u6",
+    "bash=5.2.37-2+b10",
+    "python3=3.13.5-1",
+    "git=1:2.47.3-0+deb13u1",
+    "curl=8.14.1-2+deb13u7",
+    "grep=3.11-4+b1",
+    "ca-certificates=20250419+deb13u1"
+  ]
+}

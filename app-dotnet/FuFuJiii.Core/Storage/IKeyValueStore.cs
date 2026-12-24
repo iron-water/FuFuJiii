@@ -195,7 +195,7 @@ public static class FuFuJiiiText
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     public static bool IsCanonicalUuid(string? value) =>
-        value is not null && UuidPattern.IsMatch(value);
+        value is { Length: 36 } && UuidPattern.IsMatch(value);
 
     public static bool IsPackageName(string? value) =>
         value is not null && PackagePattern.IsMatch(value);

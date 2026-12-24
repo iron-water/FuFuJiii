@@ -12,7 +12,6 @@
     <ApplicationDisplayVersion>0.3-preview</ApplicationDisplayVersion>
     <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
     <AndroidPackageFormats>apk</AndroidPackageFormats>
-    <AndroidStoreUncompressedFileExtensions>.tgz</AndroidStoreUncompressedFileExtensions>
     <AndroidStripNativeLibraries>false</AndroidStripNativeLibraries>
     <SharedSandboxDir>$(MSBuildThisFileDirectory)../../shared/sandbox/</SharedSandboxDir>
     <AndroidNdkDir Condition="'$(AndroidNdkDir)' == ''">$(LOCALAPPDATA)/Android/Sdk/ndk/27.0.12077973</AndroidNdkDir>
@@ -23,12 +22,10 @@
     <!-- Exclude stale launchers picked up by the SDK's default **/*.so glob. -->
     <AndroidNativeLibrary Remove="sandbox-native/**/*.so" />
     <AndroidAsset Include="$(MSBuildThisFileDirectory)FUMO-LICENSE.txt" />
-    <AndroidAsset Include="$(SharedSandboxDir)assets/sandbox/runtime.json" Link="Assets/sandbox/runtime.json" LogicalName="sandbox/runtime.json" />
-    <AndroidAsset Include="$(SharedSandboxDir)assets/sandbox/runtime-sources.json" Link="Assets/sandbox/runtime-sources.json" LogicalName="sandbox/runtime-sources.json" />
-    <AndroidAsset Include="$(SharedSandboxDir)assets/sandbox/alpine-python-aarch64.tgz" Link="Assets/sandbox/alpine-python-aarch64.tgz" LogicalName="sandbox/alpine-python-aarch64.tgz" />
+    <!-- The Alpine APK inputs remain under assets/ for Gradle and the legacy probe. -->
+    <AndroidAsset Include="$(SharedSandboxDir)debian/runtime.json" Link="Assets/sandbox/runtime.json" LogicalName="sandbox/runtime.json" />
     <AndroidNativeLibrary Include="$(SharedSandboxDir)jniLibs/arm64-v8a/libproot.so" Abi="arm64-v8a" Link="libs/arm64-v8a/libproot.so" />
     <AndroidNativeLibrary Include="$(SharedSandboxDir)jniLibs/arm64-v8a/libproot-loader.so" Abi="arm64-v8a" Link="libs/arm64-v8a/libproot-loader.so" />
-    <AndroidNativeLibrary Include="$(SharedSandboxDir)jniLibs/arm64-v8a/libproot-loader32.so" Abi="arm64-v8a" Link="libs/arm64-v8a/libproot-loader32.so" />
     <AndroidNativeLibrary Include="$(SharedSandboxDir)jniLibs/arm64-v8a/libtalloc.so" Abi="arm64-v8a" Link="libs/arm64-v8a/libtalloc.so" />
     <AndroidNativeLibrary Include="$(SharedSandboxDir)jniLibs/arm64-v8a/libandroid-shmem.so" Abi="arm64-v8a" Link="libs/arm64-v8a/libandroid-shmem.so" />
   </ItemGroup>
@@ -37,15 +34,31 @@
     <AndroidNativeLibrary Include="$(TailscaleNativeDir)/libfufujiii_tailscale_exec.so" Abi="arm64-v8a" Link="libs/arm64-v8a/libfufujiii_tailscale_exec.so" />
     <AndroidAsset Include="$(TailscaleNativeDir)/LICENSE.tailscale" LogicalName="LICENSE.tailscale" />
   </ItemGroup>
+  <ItemGroup Condition="'$(NativeGitPath)' != ''">
+    <AndroidAsset Include="$([System.IO.Path]::GetDirectoryName('$(NativeGitPath)'))/LICENSE.git" LogicalName="LICENSE.git" />
+    <AndroidAsset Include="$([System.IO.Path]::GetDirectoryName('$(NativeGitPath)'))/NOTICE.git" LogicalName="NOTICE.git" />
+    <AndroidNativeLibrary Include="$(NativeGitPath)" Abi="arm64-v8a" Link="libs/arm64-v8a/libfufujiii_git_exec.so" />
+    <AndroidAsset Include="$(NativeGitPath).sha256" Link="Assets/sandbox/native-git.sha256" LogicalName="sandbox/native-git.sha256" />
+  </ItemGroup>
+  <Target Name="VerifyNativeGit" BeforeTargets="PrepareForBuild" Condition="'$(NativeGitPath)' != ''">
+    <Error Condition="!Exists('$(NativeGitPath)') Or !Exists('$(NativeGitPath).sha256')" Text="NativeGitPath must identify the locally built ARM64 git executable and its adjacent .sha256 file." />
+    <GetFileHash Files="$(NativeGitPath)" Algorithm="SHA256">
+      <Output TaskParameter="Hash" PropertyName="_NativeGitHash" />
+    </GetFileHash>
+    <ReadLinesFromFile File="$(NativeGitPath).sha256">
+      <Output TaskParameter="Lines" ItemName="_NativeGitExpected" />
+    </ReadLinesFromFile>
+    <Error Condition="'$(_NativeGitHash)' != '@(_NativeGitExpected)'" Text="Native Git checksum mismatch." />
+  </Target>
   <Target Name="SetSandboxLauncherPaths">
     <PropertyGroup>
       <SandboxLauncherDir>$(IntermediateOutputPath)sandbox-native/arm64-v8a/</SandboxLauncherDir>
       <SandboxLauncherOutput>$(SandboxLauncherDir)libfufujiii_sandbox_exec.so</SandboxLauncherOutput>
+      <SandboxLauncherHash>$(SandboxLauncherDir)launcher.sha256</SandboxLauncherHash>
     </PropertyGroup>
   </Target>
-  <Target Name="BuildSandboxLauncher" BeforeTargets="_ResolveAssemblies;ResolveNativeLibraries;BeforeBuild"
-          DependsOnTargets="SetSandboxLauncherPaths"
-          Inputs="$(SandboxLauncherSource);$(MSBuildProjectFullPath)" Outputs="$(SandboxLauncherOutput)">
+  <Target Name="BuildSandboxLauncher" DependsOnTargets="SetSandboxLauncherPaths"
+          Inputs="$(SandboxLauncherSource);$(MSBuildProjectFullPath)" Outputs="$(SandboxLauncherOutput);$(SandboxLauncherHash)">
     <PropertyGroup>
       <_NdkToolchain>$(AndroidNdkDir)/toolchains/llvm/prebuilt/windows-x86_64</_NdkToolchain>
       <_ClangExe>$(_NdkToolchain)/bin/clang.exe</_ClangExe>
@@ -54,9 +67,15 @@
     <Error Condition="!Exists('$(_ClangExe)')" Text="Android NDK clang not found at $(_ClangExe). Set AndroidNdkDir." />
     <MakeDir Directories="$(SandboxLauncherDir)" />
     <Exec Command="&quot;$(_ClangExe)&quot; --target=aarch64-linux-android26 --sysroot=&quot;$(_Sysroot)&quot; -fPIE -pie -Os -Wall -Wextra -Werror -Wl,-z,max-page-size=16384 -o &quot;$(SandboxLauncherOutput)&quot; &quot;$(SandboxLauncherSource)&quot;" />
+    <GetFileHash Files="$(SandboxLauncherOutput)" Algorithm="SHA256">
+      <Output TaskParameter="Hash" PropertyName="_SandboxLauncherSha256" />
+    </GetFileHash>
+    <WriteLinesToFile File="$(SandboxLauncherHash)" Lines="$(_SandboxLauncherSha256)" Overwrite="true" Encoding="ASCII" />
   </Target>
-  <Target Name="IncludeSandboxLauncherNativeLib" AfterTargets="BuildSandboxLauncher" BeforeTargets="_ResolveAssemblies;ResolveNativeLibraries;_GenerateJavaStubs">
+  <Target Name="IncludeSandboxLauncherNativeLib" DependsOnTargets="BuildSandboxLauncher"
+          BeforeTargets="BeforeBuild;_ComputeAndroidResourcePaths;_ResolveAssemblies;ResolveNativeLibraries;_GenerateJavaStubs">
     <ItemGroup>
+      <AndroidAsset Include="$(SandboxLauncherHash)" Link="Assets/sandbox/launcher.sha256" LogicalName="sandbox/launcher.sha256" />
       <AndroidNativeLibrary Include="$(SandboxLauncherOutput)" Abi="arm64-v8a" Link="libs/arm64-v8a/libfufujiii_sandbox_exec.so" />
     </ItemGroup>
   </Target>

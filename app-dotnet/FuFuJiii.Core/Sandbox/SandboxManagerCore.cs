@@ -27,6 +27,15 @@ public interface ISandboxRuntimeInstaller
     RuntimeManifest LoadManifest();
     string? FindInstalledRootfs(RuntimeManifest manifest);
     string Install(RuntimeManifest manifest);
+
+    string InstallVerified(RuntimeManifest manifest, Action<string> verify, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var root = Install(manifest);
+        cancellationToken.ThrowIfCancellationRequested();
+        verify(root);
+        return root;
+    }
 }
 
 public sealed class SandboxManagerCore : IDisposable
@@ -149,12 +158,12 @@ public sealed class SandboxManagerCore : IDisposable
         }
     }
 
-    public SandboxStatus InstallRuntime()
+    public SandboxStatus InstallRuntime(CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (!_installer.IsDeviceSupported(out _, out var unsupportedReason))
             throw new SandboxException(unsupportedReason ?? "unsupported_abi");
 
-        RuntimeManifest manifest;
         lock (_gate)
         {
             if (_ledgerBroken)
@@ -166,14 +175,15 @@ public sealed class SandboxManagerCore : IDisposable
             _installing = true;
             _state = "installing";
             _error = null;
-            manifest = _manifest ?? _installer.LoadManifest();
-            _manifest = manifest;
         }
 
         try
         {
-            var rootfs = _installer.Install(manifest);
-            RunHealthProbes(rootfs);
+            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
+            var manifest = _manifest ?? _installer.LoadManifest();
+            lock (_gate) _manifest = manifest;
+            var rootfs = _installer.InstallVerified(manifest,
+                root => RunHealthProbes(root, manifest, lifetime.Token), lifetime.Token);
             lock (_gate)
             {
                 _rootfsPath = rootfs;
@@ -184,13 +194,19 @@ public sealed class SandboxManagerCore : IDisposable
         }
         catch (Exception ex)
         {
-            var code = ex is SandboxException se ? se.Code : "install_failed";
+            var code = ex switch
+            {
+                SandboxException se => se.Code,
+                OperationCanceledException => "install_cancelled",
+                _ => "install_failed"
+            };
             lock (_gate)
             {
                 _rootfsPath = null;
                 _state = "error";
                 _error = code;
             }
+            if (ex is OperationCanceledException or SandboxException) throw;
             throw new SandboxException(code, ex.Message);
         }
         finally
@@ -474,27 +490,44 @@ public sealed class SandboxManagerCore : IDisposable
         }
     }
 
-    private void RunHealthProbes(string rootfs)
+    private void RunHealthProbes(string rootfs, RuntimeManifest manifest, CancellationToken ct)
     {
-        ProbeOne(rootfs, ["/bin/sh", "-c", "printf FUFUJIII"], "FUFUJIII");
-        ProbeOne(rootfs, ["/usr/bin/python3", "-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}', end='')"], "3.12");
+        ProbeOne(rootfs, ["/bin/sh", "-c", "printf FUFUJIII"], "FUFUJIII", ct);
+        if (manifest.SchemaVersion == 2)
+        {
+            ProbeOne(rootfs, ["/usr/bin/python3", "-c",
+                "import os,ssl,sys; assert os.confstr('CS_GNU_LIBC_VERSION').startswith('glibc '); print(sys.version_info.major,end='')"], "3", ct);
+            ProbeOne(rootfs, ["/usr/bin/git", "--version"], "git version ", ct, prefix: true);
+        }
+        else
+            ProbeOne(rootfs, ["/usr/bin/python3", "-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}', end='')"], "3.12", ct);
     }
 
-    private void ProbeOne(string rootfs, IReadOnlyList<string> argv, string expected)
+    private void ProbeOne(string rootfs, IReadOnlyList<string> argv, string expected, CancellationToken ct, bool prefix = false)
     {
+        ct.ThrowIfCancellationRequested();
         var healthDir = Path.Combine(_baseDir, "health-workspace");
         Directory.CreateDirectory(healthDir);
         var handle = _runner.Start(new SandboxLaunchSpec(rootfs, healthDir, ".", argv, 20_000));
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(TimeSpan.FromSeconds(20));
         using var reg = cts.Token.Register(handle.Cancel);
         var (code, drainFailed) = handle.WaitForExitAsync().GetAwaiter().GetResult();
         var output = handle.Output.Snapshot();
-        if (cts.IsCancellationRequested || code != 0 || drainFailed || output.Truncated || output.Text != expected)
-            throw new SandboxException("runtime_health_failed", $"Probe failed: code={code}, out='{output.Text}'");
+        ct.ThrowIfCancellationRequested();
+        var matches = prefix ? output.Text.StartsWith(expected, StringComparison.Ordinal) &&
+            Version.TryParse(output.Text[expected.Length..].Trim(), out _) : output.Text == expected;
+        if (cts.IsCancellationRequested || code != 0 || drainFailed || output.Truncated || !matches)
+            throw new SandboxException("runtime_health_failed", $"运行时探针失败（{argv[0]}，退出码 {code}）。");
     }
+
+    public string GetWorkspaceRoot(string projectId) => ResolveWorkspace(projectId, ".");
 
     private string ResolveWorkspace(string projectId, string cwd)
     {
+        if (!FuFuJiiiText.IsCanonicalUuid(projectId) ||
+            (File.GetAttributes(_workspacesDir) & FileAttributes.ReparsePoint) != 0)
+            throw new SandboxException("invalid_workspace");
         var wsRoot = Path.GetFullPath(Path.Combine(_workspacesDir, projectId));
         var workspacesFull = Path.GetFullPath(_workspacesDir);
         if (!wsRoot.StartsWith(workspacesFull + Path.DirectorySeparatorChar, StringComparison.Ordinal))

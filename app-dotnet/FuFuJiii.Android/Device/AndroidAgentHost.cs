@@ -15,12 +15,13 @@ internal sealed class AndroidAgentHost(AndroidAppHost host)
     private IPureModelClient _model = new FuFuJiiiOfflineDemoModel();
     private HttpClient? _http;
     private Func<string?, CancellationToken, Task<long?>>? _resolve;
-    private sealed record Selection(FuFuJiiiAgentSession Session, SessionProject Project, ManagerSandboxPort Sandbox);
+    private sealed record Selection(FuFuJiiiAgentSession Session, SessionProject Project, ManagerSandboxPort Sandbox, ProjectCodingSession Coding);
     private volatile Selection? _selected;
     private FuFuJiiiAgentSession? Current => _selected?.Session;
     public string? SessionId => Current?.SessionId;
     public SessionProject? Project => _selected?.Project;
     public ManagerSandboxPort? Sandbox => _selected?.Sandbox;
+    public ProjectCodingSession? Coding => _selected?.Coding;
     private int _viewCount;
     public AgentTurnHost Turn { get; } = new();
     public ProposalInbox Approvals { get; } = new();
@@ -68,6 +69,12 @@ internal sealed class AndroidAgentHost(AndroidAppHost host)
         catch (Exception ex)
         {
             // Keep the original selection and file. Opening a different session is an explicit action.
+#if DEBUG
+            // Log method names only. Exception text may include the journal path or conversation data.
+            var methods = new System.Diagnostics.StackTrace(ex, false).GetFrames().Take(6)
+                .Select(frame => frame.GetMethod()).Select(method => $"{method?.DeclaringType?.Name}.{method?.Name}");
+            global::Android.Util.Log.Warn("AgentInit", $"{ex.GetType().Name} {string.Join(" > ", methods)}");
+#endif
             Notice = $"无法打开启动会话（{ex.GetType().Name}），原件保留。请从「项目」选择其他对话或新建。";
         }
         if (restoreError is not null) Notice = string.Join("\n", new[] { Notice, restoreError }.Where(s => s != null));
@@ -89,10 +96,11 @@ internal sealed class AndroidAgentHost(AndroidAppHost host)
                 var path = sessionId is null ? host.SessionStore.CreateLog(id) : host.SessionStore.GetLogPath(id);
                 if (!File.Exists(path)) throw new FileNotFoundException("未找到所选会话的日志。", path);
                 var sandbox = new ManagerSandboxPort(host.SandboxManager, Guid.ParseExact(id, "N").ToString("D"), project.Id);
+                var coding = new ProjectCodingSession(host.GetWorkspace(sandbox), sandbox, Approvals.ConfirmAsync);
                 var session = new FuFuJiiiAgentSession(_model, ModelId, host.CreateToolRunner(sandbox), Approvals.ConfirmAsync,
-                    sessionId: id, eventLogPath: path, contextLengthResolver: _resolve);
+                    sessionId: id, eventLogPath: path, contextLengthResolver: _resolve, coding: coding);
                 host.Projects.Select(id, project);
-                return new Selection(session, project, sandbox);
+                return new Selection(session, project, sandbox, coding);
             }).ConfigureAwait(false);
             _selected = next;
             Turn.ClearNotice();

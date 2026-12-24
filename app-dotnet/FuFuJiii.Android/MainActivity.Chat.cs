@@ -239,7 +239,8 @@ public sealed partial class MainActivity
         if (proposal is null || !_foreground) return;
         _approvalId = proposal.ProposalId;
         _approval = new AlertDialog.Builder(this)!.SetTitle("需要确认 · " + proposal.ToolName)!
-            .SetMessage(proposal.Summary + "\n\n仅对这一次操作生效，超时后自动失效。")!
+            .SetMessage(proposal.Summary + (proposal.ReviewDetails is { } details ? "\n\n" + details : "") +
+                "\n\n仅对这一次操作生效，超时后自动失效。")!
             .SetCancelable(false)!
             .SetPositiveButton("允许一次", (_, _) => Agent.Approvals.Decide(proposal.ProposalId, ProposalDecision.Approved))!
             .SetNegativeButton("拒绝", (_, _) => Agent.Approvals.Decide(proposal.ProposalId, ProposalDecision.Rejected))!.Show();

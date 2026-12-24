@@ -222,6 +222,30 @@ internal sealed class AndroidAppHost
     }
     public SandboxManagerCore SandboxManager { get; }
     public ManagerSandboxPort SandboxPort => Agent.Sandbox ?? throw new InvalidOperationException("请先打开会话。");
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, ProjectWorkspace> _workspaces = new(StringComparer.Ordinal);
+    public ProjectWorkspace GetWorkspace(ManagerSandboxPort sandbox) => _workspaces.GetOrAdd(sandbox.ProjectId, id =>
+    {
+        var root = sandbox.WorkspaceRoot;
+        var git = AndroidCheckpointGit.TryCreate(_appContext);
+        ProjectHistory? history = null;
+        if (git is not null)
+        {
+            var histories = Directory.CreateDirectory(Path.Combine(_filesRoot, "project-history"));
+            history = new ProjectHistory(root, Path.Combine(histories.FullName, id), git);
+        }
+        return new ProjectWorkspace(id, root, history)
+        {
+            AllowRegularFile = static path =>
+            {
+                try
+                {
+                    using var stat = global::Android.Systems.Os.Lstat(path);
+                    return stat is { StNlink: 1 } && global::Android.Systems.OsConstants.S_ISREG(stat.StMode);
+                }
+                catch (global::Android.Systems.ErrnoException) { return false; }
+            }
+        };
+    });
     public SessionProjects Projects { get; }
     public FileAgentSessionStore SessionStore { get; }
     public AgentToolRegistry ToolRegistry { get; }
@@ -230,10 +254,13 @@ internal sealed class AndroidAppHost
     public ReminderStore Reminders { get; }
 
     private readonly Context _appContext;
+    private readonly string _filesRoot;
     private AndroidAppHost(Context appContext)
     {
         _appContext = appContext;
-        var filesDir = appContext.FilesDir!.AbsolutePath;
+        // Android may expose the primary user's private data through an OS-owned alias.
+        // Resolve only the trusted context root. All paths below it still undergo link checks.
+        var filesDir = _filesRoot = appContext.FilesDir!.CanonicalPath;
         var cacheDir = appContext.CacheDir!.AbsolutePath;
         var nativeDir = appContext.ApplicationInfo!.NativeLibraryDir!;
 
@@ -255,7 +282,7 @@ internal sealed class AndroidAppHost
 
         var sandboxBase = Path.Combine(filesDir, "sandbox");
         var installer = new AndroidRuntimeInstaller(appContext, Path.Combine(sandboxBase, "runtime"));
-        var runner = new AndroidSandboxProcessRunner(nativeDir, Path.Combine(cacheDir, "sandbox-tmp"));
+        var runner = new AndroidSandboxProcessRunner(nativeDir, Path.Combine(cacheDir, "sandbox-tmp"), installer);
         SandboxManager = new SandboxManagerCore(sandboxBase, installer, runner);
         Projects = new SessionProjects(new AndroidKeyValueStore(
             appContext.GetSharedPreferences("agent-host", FileCreationMode.Private)!));

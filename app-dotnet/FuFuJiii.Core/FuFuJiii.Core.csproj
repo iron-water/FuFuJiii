@@ -10,6 +10,7 @@
   <ItemGroup>
     <ProjectReference Include="$(FumoSourceDir)/FuFuCode.Fumo.Kernel/FuFuCode.Fumo.Kernel.csproj" />
     <ProjectReference Include="$(FumoSourceDir)/FuFuCode.Fumo.Protocols/FuFuCode.Fumo.Protocols.csproj" />
+    <ProjectReference Include="$(FumoSourceDir)/FuFuCode.Fumo.Coding/FuFuCode.Fumo.Coding.csproj" />
   </ItemGroup>
   <Target Name="CheckFumoProjects" BeforeTargets="PrepareForBuild">
     <Error Condition="!Exists('%(ProjectReference.FullPath)')" Text="Missing %(ProjectReference.FullPath). Set FumoSourceDir to the FuFuCode src directory." />
