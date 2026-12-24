@@ -1,0 +1,46 @@
+<Project>
+  <!-- Maven restore does not resolve transitive artifacts. Bind only the app facade. -->
+  <ItemGroup Condition="'$(ShizukuGradleCache)' == ''">
+    <AndroidMavenLibrary Include="dev.rikka.shizuku:api;dev.rikka.shizuku:provider;dev.rikka.shizuku:aidl;dev.rikka.shizuku:shared"
+                         Version="13.1.5" Bind="false" />
+    <AndroidMavenLibrary Include="androidx.annotation:annotation" Version="1.3.0" Repository="Google" Bind="false" />
+  </ItemGroup>
+
+  <!-- Optional Gradle files-2.1 cache for offline builds. Never glob unrelated artifacts. -->
+  <ItemGroup Condition="'$(ShizukuGradleCache)' != ''">
+    <_ShizukuAar Include="$(ShizukuGradleCache)/dev.rikka.shizuku/api/13.1.5/*/api-13.1.5.aar" Sha256="4DEF9BDE498EF8626614C2FC5DB9AF4749C86F16F6C33E3F5658D35E70BAB59B" />
+    <_ShizukuAar Include="$(ShizukuGradleCache)/dev.rikka.shizuku/provider/13.1.5/*/provider-13.1.5.aar" Sha256="B0F18CD9812464EC171C53CAC93A819FE411718A3965C311F01EB4DE265381B3" />
+    <_ShizukuAar Include="$(ShizukuGradleCache)/dev.rikka.shizuku/aidl/13.1.5/*/aidl-13.1.5.aar" Sha256="33FE7191CDD69FCB66D649264F3B0C47ACB2F3D6343AFC05B98DBBFF6F221963" />
+    <_ShizukuAar Include="$(ShizukuGradleCache)/dev.rikka.shizuku/shared/13.1.5/*/shared-13.1.5.aar" Sha256="4659642C9339BE0A26E9C65BB8648F7AD6D8F4A465F557993CCBC78802381635" />
+    <AndroidLibrary Include="@(_ShizukuAar)" Bind="false" />
+  </ItemGroup>
+  <Target Name="VerifyShizukuCache" BeforeTargets="_CategorizeAndroidLibraries" Condition="'$(ShizukuGradleCache)' != ''">
+    <Error Condition="'@(_ShizukuAar->Count())' != '4'" Text="Expected exactly one api, provider, aidl and shared 13.1.5 AAR in ShizukuGradleCache." />
+    <VerifyFileHash File="%(_ShizukuAar.Identity)" Hash="%(_ShizukuAar.Sha256)" Algorithm="SHA256" />
+  </Target>
+
+  <ItemGroup>
+    <AndroidJavaSource Update="Shizuku/**/*.java" Bind="true" />
+    <TransformFile Include="Shizuku/Metadata.xml" />
+    <_ShizukuInterfaces Include="Shizuku/aidl/io/fufujiii/shizuku/*.aidl" />
+  </ItemGroup>
+
+  <!-- AndroidInterfaceDescription generates managed proxies. The UserService runs in a
+       dedicated Java process and needs the Android SDK's Java Stub and Proxy classes. -->
+  <Target Name="GenerateShizukuSources" BeforeTargets="_CollectJavaSourceForBinding" DependsOnTargets="_ResolveMonoAndroidSdks">
+    <PropertyGroup>
+      <_ShizukuOut>$(IntermediateOutputPath)shizuku</_ShizukuOut>
+      <_ShizukuAidl>$(AndroidSdkBuildToolsBinPath)aidl</_ShizukuAidl>
+      <_ShizukuAidl Condition="$([MSBuild]::IsOSPlatform('Windows'))">$(_ShizukuAidl).exe</_ShizukuAidl>
+    </PropertyGroup>
+    <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(ApplicationId)', '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$'))" Text="Invalid Shizuku application identity." />
+    <MakeDir Directories="$(_ShizukuOut)/io/fufujiii/shizuku" />
+    <WriteLinesToFile File="$(_ShizukuOut)/io/fufujiii/shizuku/ShizukuBuild.java" Overwrite="true" WriteOnlyWhenDifferent="true"
+                      Lines="package io.fufujiii.shizuku%3B final class ShizukuBuild { static final String PACKAGE = &quot;$(ApplicationId)&quot;%3B }" />
+    <Exec Command="&quot;$(_ShizukuAidl)&quot; --lang=java --min_sdk_version=26 -I&quot;$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/Shizuku/aidl'))&quot; -o&quot;$(_ShizukuOut)&quot; @(_ShizukuInterfaces->'&quot;%(FullPath)&quot;', ' ')" />
+    <ItemGroup>
+      <AndroidJavaSource Include="$(_ShizukuOut)/io/fufujiii/shizuku/*.java" Bind="true" />
+      <FileWrites Include="$(_ShizukuOut)/io/fufujiii/shizuku/*.java" />
+    </ItemGroup>
+  </Target>
+</Project>

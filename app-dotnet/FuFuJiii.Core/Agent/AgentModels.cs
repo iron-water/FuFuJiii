@@ -99,16 +99,9 @@ public sealed class AgentProgressGuard
     }
 }
 
-public sealed record PersistedChatMessage(
-    string Role,
-    string Content,
-    long TimestampMs,
-    string? ToolName = null,
-    bool? ToolOk = null);
-
-public sealed record AgentSessionRecord(
+/// <summary>Read-only directory listing item. The journal owns all messages and attachments.</summary>
+public sealed record AgentSessionSummary(
     string SessionId,
     string Title,
-    long CreatedAtMs,
     long UpdatedAtMs,
-    IReadOnlyList<PersistedChatMessage> Messages);
+    string? Error = null);

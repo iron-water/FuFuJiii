@@ -205,9 +205,10 @@ public sealed class SandboxManagerCore : IDisposable
         string executionId,
         IReadOnlyList<string> argv,
         string? cwd = ".",
-        long timeoutMs = 30_000)
+        long timeoutMs = 30_000,
+        string? projectId = null)
     {
-        var request = ExecutionRequest.Validate(sessionId, executionId, argv, cwd, timeoutMs);
+        var request = ExecutionRequest.Validate(sessionId, executionId, argv, cwd, timeoutMs, projectId);
         var identity = request.Identity();
 
         lock (_gate)
@@ -239,7 +240,7 @@ public sealed class SandboxManagerCore : IDisposable
             if (_queue.Count >= MaxQueued)
                 throw new SandboxException("sandbox_busy");
 
-            _ = ResolveWorkspace(request.Key.SessionId, request.Cwd);
+            _ = ResolveWorkspace(request.ProjectId, request.Cwd);
 
             TrimLocked();
             var entry = new LedgerEntry(
@@ -368,7 +369,7 @@ public sealed class SandboxManagerCore : IDisposable
             rootfs = _rootfsPath;
             try
             {
-                workspace = ResolveWorkspace(request.Key.SessionId, request.Cwd);
+                workspace = ResolveWorkspace(request.ProjectId, request.Cwd);
             }
             catch (SandboxException ex)
             {
@@ -492,9 +493,9 @@ public sealed class SandboxManagerCore : IDisposable
             throw new SandboxException("runtime_health_failed", $"Probe failed: code={code}, out='{output.Text}'");
     }
 
-    private string ResolveWorkspace(string sessionId, string cwd)
+    private string ResolveWorkspace(string projectId, string cwd)
     {
-        var wsRoot = Path.GetFullPath(Path.Combine(_workspacesDir, sessionId));
+        var wsRoot = Path.GetFullPath(Path.Combine(_workspacesDir, projectId));
         var workspacesFull = Path.GetFullPath(_workspacesDir);
         if (!wsRoot.StartsWith(workspacesFull + Path.DirectorySeparatorChar, StringComparison.Ordinal))
             throw new SandboxException("invalid_workspace");

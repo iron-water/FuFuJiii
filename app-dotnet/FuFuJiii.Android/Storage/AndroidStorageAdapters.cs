@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using Android.Content;
@@ -236,6 +237,8 @@ internal sealed class AndroidWellbeingDatabase : SQLiteOpenHelper
     public const string DbFileName = "fufujiii_wellbeing.db";
     private const int DbVersion = 1;
     private readonly Context _context;
+    // Serializes schema initialization, writes, helper-owned close and the backup file copy.
+    private readonly object _gate = new();
 
     public AndroidWellbeingDatabase(Context context) : base(context, DbFileName, null, DbVersion)
     {
@@ -246,7 +249,9 @@ internal sealed class AndroidWellbeingDatabase : SQLiteOpenHelper
 
     public override void OnCreate(SQLiteDatabase? db)
     {
-        db?.ExecSQL("""
+        if (db is null)
+            throw new InvalidOperationException("无法创建本机专注数据库结构。");
+        db.ExecSQL("""
             CREATE TABLE IF NOT EXISTS focus_logs (
                 id TEXT PRIMARY KEY,
                 label TEXT NOT NULL,
@@ -255,7 +260,7 @@ internal sealed class AndroidWellbeingDatabase : SQLiteOpenHelper
                 status TEXT NOT NULL
             );
             """);
-        db?.ExecSQL("""
+        db.ExecSQL("""
             CREATE TABLE IF NOT EXISTS restriction_audit (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 package_name TEXT NOT NULL,
@@ -269,29 +274,56 @@ internal sealed class AndroidWellbeingDatabase : SQLiteOpenHelper
 
     public void EnsureInitialized()
     {
-        using var db = WritableDatabase;
+        lock (_gate)
+            EnsureOpenLocked();
     }
+
+    /// <summary>Opens (and creates) the schema through the helper without disposing its owned connection.</summary>
+    private SQLiteDatabase EnsureOpenLocked() =>
+        WritableDatabase ?? throw new InvalidOperationException("无法打开本机专注数据库。");
 
     public void RecordFocusEvent(FocusSession session, string status)
     {
-        using var db = WritableDatabase;
-        if (db is null) return;
-        using var values = new ContentValues();
-        values.Put("id", session.Id);
-        values.Put("label", session.Label);
-        values.Put("started_at_ms", session.StartedAtMs);
-        values.Put("ends_at_ms", session.EndsAtMs);
-        values.Put("status", status);
-        db.InsertWithOnConflict("focus_logs", null, values, Conflict.Replace);
+        ArgumentNullException.ThrowIfNull(session);
+        lock (_gate)
+        {
+            // SQLiteOpenHelper owns this connection; disposing it would close the helper's cached database.
+            var db = EnsureOpenLocked();
+            using var values = new ContentValues();
+            values.Put("id", session.Id);
+            values.Put("label", session.Label);
+            values.Put("started_at_ms", session.StartedAtMs);
+            values.Put("ends_at_ms", session.EndsAtMs);
+            values.Put("status", status);
+            var rowId = db.InsertWithOnConflict("focus_logs", null, values, Conflict.Replace);
+            if (rowId < 0)
+                throw new InvalidOperationException("写入专注记录失败。");
+        }
     }
 
     public string ExportSnapshotBackup()
     {
-        EnsureInitialized();
-        var backupDir = Path.Combine(_context.FilesDir!.AbsolutePath, "backups");
-        var dest = Path.Combine(backupDir, $"fufujiii-wellbeing-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}.db");
-        Close();
-        DatabaseBackupCoordinator.ExportBackup(LivePath, dest);
-        return dest;
+        lock (_gate)
+        {
+            EnsureOpenLocked();
+            var backupDir = Path.Combine(_context.FilesDir!.AbsolutePath, "backups");
+            Directory.CreateDirectory(backupDir);
+            var dest = NextBackupPathLocked(backupDir);
+            // Close() releases the helper-owned database so SQLite flushes before the snapshot copy.
+            Close();
+            DatabaseBackupCoordinator.ExportBackup(LivePath, dest);
+            DatabaseBackupCoordinator.ValidateSqliteFile(dest);
+            return dest;
+        }
+    }
+
+    private static string NextBackupPathLocked(string backupDir)
+    {
+        // Include milliseconds and never overwrite an earlier backup made within the same second.
+        var stamp = DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture);
+        var path = Path.Combine(backupDir, $"fufujiii-wellbeing-{stamp}.db");
+        for (var suffix = 2; File.Exists(path); suffix++)
+            path = Path.Combine(backupDir, $"fufujiii-wellbeing-{stamp}-{suffix}.db");
+        return path;
     }
 }

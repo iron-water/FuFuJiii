@@ -32,7 +32,7 @@ internal sealed class AndroidPermissionsService(Context context) : IAgentPermiss
             if (appOps is null) return false;
             var uid = Process.MyUid();
             var pkg = _context.PackageName!;
-            var mode = OperatingSystem.IsAndroidVersionAtLeast(29)
+            var mode = OperatingSystem.IsAndroidVersionAtLeast(29) && !OperatingSystem.IsAndroidVersionAtLeast(36)
                 ? appOps.UnsafeCheckOpNoThrow(AppOpsManager.OpstrGetUsageStats, uid, pkg)
                 : appOps.CheckOpNoThrow(AppOpsManager.OpstrGetUsageStats, uid, pkg);
             return mode == AppOpsManagerMode.Allowed;
@@ -42,10 +42,10 @@ internal sealed class AndroidPermissionsService(Context context) : IAgentPermiss
 
     public bool HasNotifications()
     {
-        if (OperatingSystem.IsAndroidVersionAtLeast(33))
-            return _context.CheckSelfPermission(global::Android.Manifest.Permission.PostNotifications) == Permission.Granted;
+        if (OperatingSystem.IsAndroidVersionAtLeast(33) &&
+            _context.CheckSelfPermission(global::Android.Manifest.Permission.PostNotifications) != Permission.Granted) return false;
         var nm = _context.GetSystemService(Context.NotificationService) as NotificationManager;
-        return nm?.AreNotificationsEnabled() ?? true;
+        return nm?.AreNotificationsEnabled() == true;
     }
 
     public bool HasOverlay() => Settings.CanDrawOverlays(_context);
@@ -70,6 +70,8 @@ internal sealed class AndroidPermissionsService(Context context) : IAgentPermiss
 
     public bool IsCapabilityGranted(string capability) => capability switch
     {
+        "batteryOptimization" => (_context.GetSystemService(Context.PowerService) as PowerManager)
+            ?.IsIgnoringBatteryOptimizations(_context.PackageName!) == true,
         "usageAccess" => HasUsageAccess(),
         "notifications" => HasNotifications(),
         "overlay" => HasOverlay(),
@@ -83,6 +85,7 @@ internal sealed class AndroidPermissionsService(Context context) : IAgentPermiss
         {
             Intent? intent = capability switch
             {
+                "batteryOptimization" => new Intent(Settings.ActionRequestIgnoreBatteryOptimizations, Uri.Parse($"package:{_context.PackageName}")),
                 "usageAccess" => new Intent(Settings.ActionUsageAccessSettings),
                 "notifications" => new Intent(Settings.ActionAppNotificationSettings)
                     .PutExtra(Settings.ExtraAppPackage, _context.PackageName),
@@ -205,13 +208,17 @@ internal sealed class AndroidAppHost
     public AndroidShizukuClient Shizuku { get; }
     public AndroidTailscaleNode Tailscale { get; }
     public SandboxManagerCore SandboxManager { get; }
-    public ManagerSandboxPort SandboxPort { get; }
+    public ManagerSandboxPort SandboxPort => Agent.Sandbox ?? throw new InvalidOperationException("请先打开会话。");
+    public SessionProjects Projects { get; }
     public FileAgentSessionStore SessionStore { get; }
     public AgentToolRegistry ToolRegistry { get; }
-    public AgentPorts Ports { get; }
+    public AndroidAgentHost Agent { get; }
+    public ReminderStore Reminders { get; }
 
+    private readonly Context _appContext;
     private AndroidAppHost(Context appContext)
     {
+        _appContext = appContext;
         var filesDir = appContext.FilesDir!.AbsolutePath;
         var cacheDir = appContext.CacheDir!.AbsolutePath;
         var nativeDir = appContext.ApplicationInfo!.NativeLibraryDir!;
@@ -237,19 +244,14 @@ internal sealed class AndroidAppHost
         var installer = new AndroidRuntimeInstaller(appContext, Path.Combine(sandboxBase, "runtime"));
         var runner = new AndroidSandboxProcessRunner(nativeDir, Path.Combine(cacheDir, "sandbox-tmp"));
         SandboxManager = new SandboxManagerCore(sandboxBase, installer, runner);
-        SandboxPort = new ManagerSandboxPort(SandboxManager);
-        SessionStore = new FileAgentSessionStore(Path.Combine(filesDir, "agent-sessions.json"));
+        Projects = new SessionProjects(new AndroidKeyValueStore(
+            appContext.GetSharedPreferences("agent-host", FileCreationMode.Private)!));
+        SessionStore = new FileAgentSessionStore(Path.Combine(filesDir, "sessions"));
+        Reminders = new ReminderStore(new AndroidKeyValueStore(
+            appContext.GetSharedPreferences(ReminderStore.PrefsName, FileCreationMode.Private)!));
         ToolRegistry = new AgentToolRegistry();
 
-        Ports = new AgentPorts(
-            new StoreSupervisionPort(SupervisionStore, enabled => AndroidSupervisionService.SyncServiceState(appContext, enabled)),
-            new StoreNotificationPort(NotificationReplyStore),
-            DeviceStatus,
-            UsageStats,
-            Shizuku,
-            Permissions,
-            SandboxPort,
-            new StoreMomentumPort(MomentumStore));
+        Agent = new AndroidAgentHost(this);
     }
 
     public static AndroidAppHost Get(Context context)
@@ -263,5 +265,8 @@ internal sealed class AndroidAppHost
         }
     }
 
-    public AgentToolRunner CreateToolRunner() => new(ToolRegistry, Ports);
+    public AgentToolRunner CreateToolRunner(ManagerSandboxPort sandbox) => new(ToolRegistry, new AgentPorts(
+        new StoreSupervisionPort(SupervisionStore, enabled => AndroidSupervisionService.SyncServiceState(_appContext, enabled)),
+        new StoreNotificationPort(NotificationReplyStore), DeviceStatus, UsageStats, Shizuku, Permissions, sandbox,
+        new StoreMomentumPort(MomentumStore)));
 }

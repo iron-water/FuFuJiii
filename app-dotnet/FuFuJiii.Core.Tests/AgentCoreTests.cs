@@ -14,14 +14,14 @@ namespace FuFuJiii.Core.Tests;
 public sealed class AgentCoreTests
 {
     [Fact]
-    public void MinisProviderConfig_ImportsHttpEndpointAndModels()
+    public void MinisProviderConfig_ImportsHttpsEndpointAndModels()
     {
         var config = MinisProviderConfigParser.Parse("""
             {
               "label": "Test Provider",
               "providerType": "openAI",
               "credentialType": "apiKey",
-              "customBaseURL": "http://models.example.test:3425/v1",
+              "customBaseURL": "https://models.example.test:3425/v1",
               "appendV1Suffix": false,
               "models": [
                 {"modelId":"alpha","displayName":"Alpha","isHidden":false},
@@ -31,22 +31,32 @@ public sealed class AgentCoreTests
             """);
 
         Assert.Equal(ModelProtocolKind.OpenAiCompatible, config.Protocol);
-        Assert.Equal("http://models.example.test:3425/v1", config.EffectiveBaseUrl);
+        Assert.Equal("https://models.example.test:3425/v1", config.EffectiveBaseUrl);
         Assert.Equal("alpha", Assert.Single(config.Models, model => !model.IsHidden).ModelId);
         Assert.Equal("hidden", Assert.Single(config.Models, model => model.IsHidden).ModelId);
     }
 
     [Fact]
-    public void ModelEndpoint_AllowsHttpAndRejectsCredentialsOrFragments()
+    public void MinisProviderConfig_RejectsRemoteHttpOnImport()
+    {
+        Assert.Throws<ArgumentException>(() => MinisProviderConfigParser.Parse("""
+            {"providerType":"openAI","customBaseURL":"http://models.example.test:3425/v1"}
+            """));
+    }
+
+    [Fact]
+    public void ModelEndpoint_AllowsHttpsOrLoopbackHttpAndRejectsCredentialsQueriesAndFragments()
     {
         Assert.Equal("http://127.0.0.1:3425/v1", FuFuJiiiModelEndpoint.NormalizeBaseUrl("http://127.0.0.1:3425", appendV1Suffix: true));
         Assert.Equal("http://127.0.0.1:3425/v1", FuFuJiiiModelEndpoint.NormalizeBaseUrl("http://127.0.0.1:3425/v1/", appendV1Suffix: true));
         Assert.Equal("https://example.test/base", FuFuJiiiModelEndpoint.NormalizeBaseUrl("https://example.test/base"));
-        Assert.Throws<ArgumentException>(() => FuFuJiiiModelEndpoint.NormalizeBaseUrl("http://user@example.test"));
-        Assert.Throws<ArgumentException>(() => FuFuJiiiModelEndpoint.NormalizeBaseUrl("http://example.test/path?token=secret"));
+        Assert.Throws<ArgumentException>(() => FuFuJiiiModelEndpoint.NormalizeBaseUrl("http://example.test/v1"));
+        Assert.Throws<ArgumentException>(() => FuFuJiiiModelEndpoint.NormalizeBaseUrl("https://user@example.test"));
+        Assert.Throws<ArgumentException>(() => FuFuJiiiModelEndpoint.NormalizeBaseUrl("https://example.test/path?token=secret"));
+        Assert.Throws<ArgumentException>(() => FuFuJiiiModelEndpoint.NormalizeBaseUrl("https://example.test/path#fragment"));
         Assert.Throws<ArgumentException>(() => FuFuJiiiModelEndpoint.NormalizeBaseUrl("ftp://example.test"));
-        Assert.Equal("http://example.test/v1", FuFuJiiiModelEndpoint.CatalogBaseUrl(
-            "http://example.test/v1/chat/completions", ModelProtocolKind.OpenAiCompatible));
+        Assert.Equal("https://example.test/v1", FuFuJiiiModelEndpoint.CatalogBaseUrl(
+            "https://example.test/v1/chat/completions", ModelProtocolKind.OpenAiCompatible));
     }
 
     [Fact]
@@ -115,6 +125,25 @@ public sealed class AgentCoreTests
     }
 
     [Fact]
+    public async Task CancelledApprovalReleasesWriteGateAndDeadlineIsExclusive()
+    {
+        long time = 1000;
+        var store = new SupervisionStore(new InMemoryKeyValueStore(), () => time);
+        var ports = CreatePorts(store, new NotificationReplyStore(new InMemoryKeyValueStore()),
+            new MomentumStore(new InMemoryKeyValueStore()));
+        var runner = new AgentToolRunner(new AgentToolRegistry(), ports, () => time);
+        var call = new AgentToolCall("toggle", "supervision.set_enabled", new Dictionary<string, object?> { ["enabled"] = true });
+        var first = (await runner.StepAsync(call)).PendingProposal!;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runner.ConfirmAsync(first.ProposalId,
+            first.ConfirmationToken, new CancellationToken(canceled: true)));
+        Assert.Null(runner.ActiveProposal);
+        var next = (await runner.StepAsync(call)).PendingProposal!;
+        time = next.ExpiresAtMs;
+        Assert.Equal("expired", (await runner.ConfirmAsync(next.ProposalId, next.ConfirmationToken)).ErrorCode);
+        Assert.False(store.GetSnapshot().Enabled);
+    }
+
+    [Fact]
     public async Task Session_SendsEachTurnOnce_EvenWhenUserRepeatsText()
     {
         var model = new RecordingModel();
@@ -129,42 +158,30 @@ public sealed class AgentCoreTests
         Assert.Equal([FuFuJiiiAgentSession.SystemPrompt, "one", "answer-1", "two", "answer-2", "two"],
             last.Select(m => m.Content));
         Assert.Equal(last.Length, last.Select(m => m.EntryId).Distinct().Count());
-        Assert.Equal(6, session.PersistedMessages.Count);
+        Assert.Single(session.Messages, m => m.Role == PureAgentRole.System);
+        Assert.Equal(6, session.Messages.Count(m => m.Role != PureAgentRole.System));
+        Assert.Equal("answer-3", session.Messages[^1].Content);
     }
 
     [Fact]
-    public async Task Session_SeedsPreviewTextOnce_AndKeepsUnpairedToolSummaryInUiOnly()
-    {
-        var record = new AgentSessionRecord("preview", "old title", 1, 3,
-            [new("user", "old question", 1), new("tool", "summary", 2, "device.status", true),
-             new("assistant", "old answer", 3)]);
-        var model = new RecordingModel();
-        var session = CreateSession(model, record);
-
-        await session.SendAsync("new question", new NativeAgentCallbacks());
-        await session.SendAsync("follow up", new NativeAgentCallbacks());
-
-        Assert.Equal([4, 6], model.Requests.Select(messages => messages.Length));
-        Assert.Equal([FuFuJiiiAgentSession.SystemPrompt, "old question", "old answer", "new question", "answer-1", "follow up"],
-            model.Requests[^1].Select(m => m.Content));
-        Assert.Equal("summary", Assert.Single(session.PersistedMessages, m => m.Role == "tool").Content);
-        Assert.Equal(record.Title, session.Title);
-    }
-
-    [Fact]
-    public async Task Session_ReopensJournalWithToolPair_WithoutReplayingPreviewOrCallingToolAgain()
+    public async Task Session_ReopensJournalWithToolPair_WithoutCallingToolAgain()
     {
         var temp = Directory.CreateTempSubdirectory("fufujiii-turns-");
         try
         {
-            var path = Path.Combine(temp.FullName, "session.jsonl");
+            var path = new FileAgentSessionStore(temp.FullName).GetLogPath(Guid.NewGuid().ToString("N"));
             var firstModel = new RecordingModel(callDevice: true);
             var first = CreateSession(firstModel, eventLogPath: path);
             await first.SendAsync("check device", new NativeAgentCallbacks());
             Assert.Equal([2, 4], firstModel.Requests.Select(messages => messages.Length));
 
             var nextModel = new RecordingModel();
-            var resumed = CreateSession(nextModel, first.ToRecord(), path);
+            var before = File.ReadAllBytes(path);
+            var resumed = CreateSession(nextModel, first.SessionId, path);
+            Assert.Equal(before, File.ReadAllBytes(path));
+            Assert.Equal(first.Messages.Select(m => m.EntryId), resumed.Messages.Select(m => m.EntryId));
+            Assert.Equal("check device", resumed.Title);
+            Assert.Null(resumed.RecoveryNotice);
             var result = await resumed.SendAsync("continue", new NativeAgentCallbacks());
 
             Assert.Empty(result.ToolResults);
@@ -191,27 +208,32 @@ public sealed class AgentCoreTests
         var session = CreateSession(model);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             session.SendAsync("cancelled", new NativeAgentCallbacks(), new CancellationToken(canceled: true)));
-        Assert.Empty(session.PersistedMessages);
+        Assert.Empty(session.Messages);
         await session.SendAsync("accepted", new NativeAgentCallbacks());
         Assert.Equal([FuFuJiiiAgentSession.SystemPrompt, "accepted"], Assert.Single(model.Requests).Select(m => m.Content));
     }
 
-    private static FuFuJiiiAgentSession CreateSession(IPureModelClient model, AgentSessionRecord? restored = null,
-        string? eventLogPath = null)
+    internal static AgentToolRunner CreateRunner() => new(new AgentToolRegistry(),
+        CreatePorts(new SupervisionStore(new InMemoryKeyValueStore()),
+            new NotificationReplyStore(new InMemoryKeyValueStore()), new MomentumStore(new InMemoryKeyValueStore())));
+
+    internal static FuFuJiiiAgentSession CreateSession(IPureModelClient model, string? sessionId = null,
+        string? eventLogPath = null, Func<string?, CancellationToken, Task<long?>>? contextLengthResolver = null)
     {
-        var ports = CreatePorts(new SupervisionStore(new InMemoryKeyValueStore()),
-            new NotificationReplyStore(new InMemoryKeyValueStore()), new MomentumStore(new InMemoryKeyValueStore()));
-        return new FuFuJiiiAgentSession(model, "recording", new AgentToolRunner(new AgentToolRegistry(), ports),
-            (_, _) => Task.FromResult(ProposalDecision.Rejected), restored: restored, eventLogPath: eventLogPath);
+        return new FuFuJiiiAgentSession(model, "recording", CreateRunner(),
+            (_, _) => Task.FromResult(ProposalDecision.Rejected), sessionId: sessionId, eventLogPath: eventLogPath,
+            contextLengthResolver: contextLengthResolver);
     }
 
-    private sealed class RecordingModel(bool callDevice = false) : IPureModelClient
+    internal sealed class RecordingModel(bool callDevice = false) : IPureModelClient
     {
         public List<PureAgentMessage[]> Requests { get; } = [];
+        public List<string?> ModelIds { get; } = [];
 
         public Task<PureModelResponse> GenerateAsync(PureModelRequest request, CancellationToken cancellationToken = default)
         {
             Requests.Add(request.Messages.ToArray());
+            ModelIds.Add(request.ModelId);
             if (callDevice && Requests.Count == 1)
                 return Task.FromResult(PureModelResponse.FromToolCalls([new("call-device", "device.status", "{}")]));
             return Task.FromResult(PureModelResponse.FromText($"answer-{Requests.Count}"));
@@ -231,11 +253,19 @@ public sealed class AgentCoreTests
             var ports = CreatePorts(supStore, notifStore, momStore);
             var runner = new AgentToolRunner(new AgentToolRegistry(), ports);
 
+            var store = new FileAgentSessionStore(temp);
+            var id = Guid.NewGuid().ToString("N");
+            var path = store.GetLogPath(id);
+            string? token = null;
             var session = new FuFuJiiiAgentSession(
                 new FuFuJiiiOfflineDemoModel(),
                 "fufujiii-offline-demo",
                 runner,
-                (_, _) => Task.FromResult(ProposalDecision.Approved));
+                (proposal, _) =>
+                {
+                    token = proposal.ConfirmationToken;
+                    return Task.FromResult(ProposalDecision.Approved);
+                }, sessionId: id, eventLogPath: path);
 
             var result = await session.SendAsync(FuFuJiiiOfflineDemoModel.DemoSupervisionPrompt, new NativeAgentCallbacks());
             Assert.NotEmpty(result.ToolResults);
@@ -244,11 +274,15 @@ public sealed class AgentCoreTests
             Assert.Single(supStore.GetSnapshot().Rules);
             Assert.Equal("明早读书", supStore.GetSnapshot().Rules[0].Title);
 
-            var store = new FileAgentSessionStore(Path.Combine(temp, "sessions.json"));
-            store.SaveSession(session.ToRecord());
-            var loaded = store.LoadSession(session.SessionId);
-            Assert.NotNull(loaded);
-            Assert.True(loaded!.Messages.Count >= 3);
+            var item = Assert.Single(store.ListSessions());
+            Assert.Null(item.Error);
+            Assert.Equal(session.SessionId, item.SessionId);
+            Assert.Equal(session.Title, item.Title);
+            Assert.False(string.IsNullOrEmpty(token));
+            Assert.DoesNotContain(token, File.ReadAllText(path));
+            var loaded = CreateSession(new RecordingModel(), item.SessionId, store.GetLogPath(item.SessionId));
+            Assert.Equal(session.Messages.Select(m => m.EntryId), loaded.Messages.Select(m => m.EntryId));
+            Assert.Equal(result.ToolResults[0].Content, Assert.Single(loaded.Messages, m => m.Role == PureAgentRole.Tool).Content);
         }
         finally
         {

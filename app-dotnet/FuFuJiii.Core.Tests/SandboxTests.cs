@@ -1,5 +1,6 @@
 using System.Formats.Tar;
 using System.Text;
+using FuFuJiii.Core.Agent;
 using FuFuJiii.Core.Sandbox;
 using Xunit;
 
@@ -149,6 +150,47 @@ public sealed class SandboxTests
         }
     }
 
+    [Fact]
+    public async Task ProjectWorkspaces_AreSharedOnlyWithinProjectAndKeepPerSessionExecutionKeys()
+    {
+        var temp = Directory.CreateTempSubdirectory("project-workspaces-");
+        try
+        {
+            var installer = new FakeInstaller(RuntimeManifest.Parse(SampleManifestJson), Path.Combine(temp.FullName, "rootfs"));
+            var runner = new FakeRunner();
+            var project = Guid.NewGuid().ToString();
+            var other = Guid.NewGuid().ToString();
+            var sid = Guid.NewGuid().ToString();
+            var eid = Guid.NewGuid().ToString();
+            var root = Path.Combine(temp.FullName, "workspaces", project);
+            using (var manager = new SandboxManagerCore(temp.FullName, installer, runner))
+            {
+                manager.InstallRuntime();
+                var first = new ManagerSandboxPort(manager, sid, project);
+                var second = new ManagerSandboxPort(manager, Guid.NewGuid().ToString(), project);
+                var separate = new ManagerSandboxPort(manager, Guid.NewGuid().ToString(), other);
+                Assert.Equal("exited", (await first.ExecuteAsync(eid, ["pwd"], ".", 5000)).State);
+                Assert.Equal(root, runner.LastWorkspace);
+                Directory.CreateDirectory(Path.Combine(root, "shared"));
+                Assert.Equal("exited", (await second.ExecuteAsync(eid, ["pwd"], "shared", 5000)).State);
+                Assert.Equal(root, runner.LastWorkspace);
+                Assert.NotEqual(manager.GetExecution(sid, eid).Key, manager.GetExecution(second.SessionId, eid).Key);
+                var conflict = Assert.Throws<SandboxException>(() => manager.StartExecution(sid, eid, ["pwd"], ".", 5000, other));
+                Assert.Equal("execution_id_conflict", conflict.Code);
+                var missing = await Assert.ThrowsAsync<SandboxException>(() => separate.ExecuteAsync(eid, ["pwd"], "shared", 5000));
+                Assert.Equal("invalid_cwd", missing.Code);
+                Assert.Equal("exited", (await separate.ExecuteAsync(eid, ["pwd"], ".", 5000)).State);
+                Assert.Equal(Path.Combine(temp.FullName, "workspaces", other), runner.LastWorkspace);
+                Assert.Throws<SandboxException>(() => manager.StartExecution(sid, Guid.NewGuid().ToString(), ["pwd"], projectId: "../escape"));
+            }
+            using var reopened = new SandboxManagerCore(temp.FullName, installer, runner);
+            Assert.Equal("exited", reopened.StartExecution(sid, eid, ["pwd"], ".", 5000, project).State);
+            Assert.Equal("execution_id_conflict", Assert.Throws<SandboxException>(() =>
+                reopened.StartExecution(sid, eid, ["pwd"], ".", 5000, other)).Code);
+        }
+        finally { temp.Delete(recursive: true); }
+    }
+
     private sealed class FakeInstaller(RuntimeManifest manifest, string rootfsPath) : ISandboxRuntimeInstaller
     {
         private bool _installed;
@@ -170,8 +212,10 @@ public sealed class SandboxTests
 
     private sealed class FakeRunner : ISandboxProcessRunner
     {
+        public string? LastWorkspace { get; private set; }
         public ISandboxProcessHandle Start(SandboxLaunchSpec spec)
         {
+            LastWorkspace = spec.WorkspacePath;
             var outText = spec.Argv switch
             {
                 ["/bin/sh", "-c", "printf FUFUJIII"] => "FUFUJIII",

@@ -25,10 +25,10 @@ internal static class AndroidNotificationHelper
 
         using var svcChannel = new NotificationChannel(
             N9NotificationPolicy.SupervisionServiceChannelId,
-            "FuFuJiii 本机监督服务",
+            "FuFuJiii 本机服务",
             NotificationImportance.Low)
         {
-            Description = "保持本机前台监督规则运行的前台通知",
+            Description = "保持本地对话、审批、提醒及可选的监督规则运行",
         };
         nm.CreateNotificationChannel(svcChannel);
 
@@ -48,8 +48,8 @@ internal static class AndroidNotificationHelper
         var launchIntent = new Intent(context, typeof(MainActivity));
         var pending = PendingIntent.GetActivity(context, 1, launchIntent, PendingIntentFlags.Immutable | PendingIntentFlags.UpdateCurrent);
         return new Notification.Builder(context, N9NotificationPolicy.SupervisionServiceChannelId)
-            .SetContentTitle("FuFuJiii 本机监督运行中")
-            .SetContentText($"当前监控 {activeRuleCount} 条启用规则")
+            .SetContentTitle("FuFuJiii 本机服务运行中")
+            .SetContentText($"对话、审批与定时提醒 · 监督规则 {activeRuleCount} 条")
             .SetSmallIcon(global::Android.Resource.Drawable.IcDialogInfo)
             .SetOngoing(true)
             .SetContentIntent(pending)
@@ -73,7 +73,9 @@ internal static class AndroidNotificationHelper
             intent.PutExtra(ExtraRuleTitle, ev.Title);
             intent.PutExtra(ExtraPublicationId, pubId);
             intent.PutExtra(ExtraCallerPackage, pkg);
-            var flags = PendingIntentFlags.UpdateCurrent | (mutable ? PendingIntentFlags.Mutable : PendingIntentFlags.Immutable);
+            var flags = PendingIntentFlags.UpdateCurrent;
+            if (!mutable) flags |= PendingIntentFlags.Immutable;
+            else if (OperatingSystem.IsAndroidVersionAtLeast(31)) flags |= PendingIntentFlags.Mutable;
             return PendingIntent.GetBroadcast(context, reqCode, intent, flags)!;
         }
 
@@ -104,12 +106,12 @@ internal static class AndroidNotificationHelper
     }
 }
 
-[Service(
-    Exported = false,
+[Service(Name = "io.fufujiii.dotnet.preview.AgentHostService", Exported = false,
     ForegroundServiceType = ForegroundService.TypeSpecialUse)]
 public sealed class AndroidSupervisionService : Service
 {
     private CancellationTokenSource? _cts;
+    private AgentNotifications? _notifications;
     private ForegroundReducer? _reducer;
     private long _lastPollMs;
 
@@ -119,13 +121,8 @@ public sealed class AndroidSupervisionService : Service
     {
         var host = AndroidAppHost.Get(this);
         var snap = host.SupervisionStore.GetSnapshot();
-        if (!snap.Enabled)
-        {
-            StopSelf();
-            return StartCommandResult.NotSticky;
-        }
-
-        var notif = AndroidNotificationHelper.BuildServiceNotification(this, snap.Rules.Count(static r => r.Enabled));
+        var notif = AndroidNotificationHelper.BuildServiceNotification(this,
+            snap.Enabled ? snap.Rules.Count(static r => r.Enabled) : 0);
         if (OperatingSystem.IsAndroidVersionAtLeast(34))
             StartForeground(N9NotificationPolicy.ServiceNotificationId, notif, ForegroundService.TypeSpecialUse);
         else
@@ -133,11 +130,13 @@ public sealed class AndroidSupervisionService : Service
 
         if (_cts is null)
         {
-            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            _reducer = new ForegroundReducer(now);
-            _lastPollMs = now;
+            _notifications = new AgentNotifications(this, host);
+            _notifications.Start();
+            _ = host.Agent.InitializeAsync();
+            _lastPollMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             _cts = new CancellationTokenSource();
-            _ = Task.Run(() => PollLoopAsync(_cts.Token));
+            var token = _cts.Token;
+            _ = Task.Run(() => PollLoopAsync(token));
         }
         return StartCommandResult.Sticky;
     }
@@ -145,30 +144,35 @@ public sealed class AndroidSupervisionService : Service
     private async Task PollLoopAsync(CancellationToken ct)
     {
         var host = AndroidAppHost.Get(this);
+        var nextReminderCheck = 0L;
         while (!ct.IsCancellationRequested)
         {
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (SystemClock.ElapsedRealtime() >= nextReminderCheck)
+            {
+                try { _notifications!.DeliverReminders(); }
+                catch (Exception ex) { global::Android.Util.Log.Warn("FuFuJiii", $"Reminder delivery: {ex.GetType().Name}"); }
+                nextReminderCheck = SystemClock.ElapsedRealtime() + 15_000;
+            }
             try
             {
-                var snap = host.SupervisionStore.GetSnapshot();
-                if (!snap.Enabled)
+                if (!host.SupervisionStore.GetSnapshot().Enabled)
                 {
-                    StopSelf();
-                    return;
+                    _reducer = null;
                 }
-                var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                var events = QueryForegroundEvents(_lastPollMs, now);
-                _lastPollMs = now;
-                var state = _reducer!.Reduce(events, now);
-                if (state.PackageName is not null)
+                else
                 {
-                    var fired = host.SupervisionStore.EvaluateForeground(state.PackageName, now);
-                    foreach (var ev in fired)
-                        AndroidNotificationHelper.PostReminderAlert(this, ev);
+                    _reducer ??= new ForegroundReducer(now);
+                    var state = _reducer.Reduce(QueryForegroundEvents(_lastPollMs, now), now);
+                    if (state.PackageName is not null)
+                    {
+                        var fired = host.SupervisionStore.EvaluateForeground(state.PackageName, now);
+                        foreach (var ev in fired) AndroidNotificationHelper.PostReminderAlert(this, ev);
+                    }
                 }
             }
-            catch
-            {
-            }
+            catch (Exception ex) { global::Android.Util.Log.Warn("FuFuJiii", $"Supervision: {ex.GetType().Name}"); }
+            _lastPollMs = now;
             try { await Task.Delay(5000, ct).ConfigureAwait(false); }
             catch (System.OperationCanceledException) { break; }
         }
@@ -190,15 +194,24 @@ public sealed class AndroidSupervisionService : Service
         while (usageEvents.HasNextEvent)
         {
             usageEvents.GetNextEvent(ev);
-            ForegroundEventKind? kind = ev.EventType switch
+            ForegroundEventKind? kind = null;
+            if (OperatingSystem.IsAndroidVersionAtLeast(29))
             {
-                UsageEventType.ActivityResumed => ForegroundEventKind.Resumed,
-                UsageEventType.ActivityPaused => ForegroundEventKind.Paused,
-                UsageEventType.ActivityStopped => ForegroundEventKind.Stopped,
-                UsageEventType.ScreenNonInteractive => ForegroundEventKind.ScreenNonInteractive,
-                UsageEventType.KeyguardShown => ForegroundEventKind.KeyguardShown,
-                _ => null,
-            };
+                kind = ev.EventType switch
+                {
+                    UsageEventType.ActivityResumed => ForegroundEventKind.Resumed,
+                    UsageEventType.ActivityPaused => ForegroundEventKind.Paused,
+                    UsageEventType.ActivityStopped => ForegroundEventKind.Stopped,
+                    _ => null,
+                };
+            }
+            else if (ev.EventType == UsageEventType.MoveToForeground) kind = ForegroundEventKind.Resumed;
+            else if (ev.EventType == UsageEventType.MoveToBackground) kind = ForegroundEventKind.Paused;
+            if (OperatingSystem.IsAndroidVersionAtLeast(28))
+            {
+                if (ev.EventType == UsageEventType.ScreenNonInteractive) kind = ForegroundEventKind.ScreenNonInteractive;
+                if (ev.EventType == UsageEventType.KeyguardShown) kind = ForegroundEventKind.KeyguardShown;
+            }
             if (kind is not null)
                 list.Add(new ForegroundEvent(kind.Value, ev.PackageName, ev.TimeStamp));
         }
@@ -207,24 +220,24 @@ public sealed class AndroidSupervisionService : Service
 
     public override void OnDestroy()
     {
+        _notifications?.Stop();
         _cts?.Cancel();
         _cts?.Dispose();
         _cts = null;
         base.OnDestroy();
     }
 
-    public static void SyncServiceState(Context context, bool enabled)
+    // The supervision switch controls polling only. Chat and reminders must remain available.
+    public static bool SyncServiceState(Context context, bool enabled)
     {
-        var intent = new Intent(context, typeof(AndroidSupervisionService));
-        if (enabled)
+        try
         {
-            try { context.StartForegroundService(intent); }
-            catch { }
+            return context.StartForegroundService(new Intent(context, typeof(AndroidSupervisionService))) is not null;
         }
-        else
+        catch (Exception ex)
         {
-            try { context.StopService(intent); }
-            catch { }
+            global::Android.Util.Log.Warn("FuFuJiii", $"Foreground service start: {ex.GetType().Name}");
+            return false;
         }
     }
 }
@@ -238,8 +251,13 @@ public sealed class AndroidSupervisionBootReceiver : BroadcastReceiver
         if (context is null || intent?.Action != Intent.ActionBootCompleted)
             return;
         var host = AndroidAppHost.Get(context);
-        if (host.SupervisionStore.GetSnapshot().Enabled)
-            AndroidSupervisionService.SyncServiceState(context, true);
+        try
+        {
+            var enabled = host.SupervisionStore.GetSnapshot().Enabled;
+            if (enabled || host.Reminders.ListAll().Count > 0)
+                AndroidSupervisionService.SyncServiceState(context, enabled);
+        }
+        catch (Exception ex) { global::Android.Util.Log.Warn("FuFuJiii", $"Boot restore: {ex.GetType().Name}"); }
     }
 }
 

@@ -21,29 +21,26 @@ namespace FuFuJiii.Android;
 
 [Activity(Label = "FuFuJiii", MainLauncher = true, Exported = true,
     ConfigurationChanges = ConfigChanges.KeyboardHidden | ConfigChanges.Orientation | ConfigChanges.ScreenSize)]
-public sealed class MainActivity : Activity
+public sealed partial class MainActivity : Activity
 {
     private enum Page { Chat, Workspace, Settings }
 
-    private readonly Dictionary<string, TextView> _toolCards = new(StringComparer.Ordinal);
     private readonly Dictionary<Page, (LinearLayout Item, TextView Title, Glyph Icon)> _tabs = [];
-    private readonly StringBuilder _streamedText = new();
 
     private AndroidAppHost _host = null!;
     private UiKit _ui = null!;
-    private FuFuJiiiAgentSession _session = null!;
     private WorkspacePageController _workspace = null!;
-    private IPureModelClient _activeModel = null!;
-    private HttpClient? _http;
-    private IDisposable? _disposableClient;
-    private CancellationTokenSource? _turnCts;
-    private string _activeModelId = "fufujiii-offline-demo";
+    private AndroidAgentHost Agent => _host.Agent;
+    internal const string OpenChatAction = "io.fufujiii.dotnet.preview.OPEN_CHAT";
     private ModelProtocolKind _selectedProtocol = ModelProtocolKind.OpenAiCompatible;
     private Page _selectedPage = Page.Chat;
     private bool _foreground;
     private bool _destroyed;
     private bool _applyingModel;
-    private bool _modelUsesTailscale;
+    private bool _loaded;
+    private int _renderPending;
+    private AlertDialog? _approval;
+    private string? _approvalId;
     private readonly CancellationTokenSource _activityLifetime = new();
 
     private ScrollView _scroll = null!;
@@ -74,6 +71,8 @@ public sealed class MainActivity : Activity
     private readonly Dictionary<ModelProtocolKind, Button> _protocolButtons = [];
     private IReadOnlyList<MinisModelEntry> _modelCatalog = [];
     private string? _catalogEndpoint;
+    private ModelProtocolKind _catalogProtocol;
+    private bool CatalogMatches(string endpoint) => _catalogEndpoint == endpoint && _catalogProtocol == _selectedProtocol;
     private string _providerLabel = "手动配置";
     private const int ImportMinisConfigRequestCode = 4201;
 
@@ -99,17 +98,43 @@ public sealed class MainActivity : Activity
             Window.InsetsController?.SetSystemBarsAppearance(0, (int)bars);
         }
 
-        ResetSession(new FuFuJiiiOfflineDemoModel(), "fufujiii-offline-demo", "离线验证");
+        SetRunning(false);
         _settings.Restore(savedInstanceState?.GetString("settingsRoute"));
         SwitchPage(savedInstanceState?.GetString("page") is { } pageName
             && Enum.TryParse<Page>(pageName, out var page) ? page : Page.Chat);
         RestoreModelSettings();
     }
 
-    protected override void OnStart()
+    protected override async void OnStart()
     {
         base.OnStart();
         _foreground = true;
+        Agent.ViewVisible(true);
+        Agent.Changed += QueueRender;
+        Agent.Turn.Changed += QueueRender;
+        Agent.Approvals.Changed += QueueRender;
+        _assistantBubble = null;
+        if (!Supervision.AndroidSupervisionService.SyncServiceState(this, _host.SupervisionStore.GetSnapshot().Enabled))
+            Toast.MakeText(this, "前台服务启动失败，后台运行和提醒可能中断。", ToastLength.Long)?.Show();
+        await Agent.InitializeAsync();
+        if (_destroyed || !_foreground) return;
+        _loaded = true;
+        RenderChat();
+        if (OperatingSystem.IsAndroidVersionAtLeast(33) && !_host.Permissions.HasNotifications())
+        {
+            var prefs = GetSharedPreferences("notification-request", FileCreationMode.Private);
+            if (prefs?.GetBoolean("requested", false) == false)
+            {
+                prefs.Edit()?.PutBoolean("requested", true)?.Apply();
+                RequestPermissions([global::Android.Manifest.Permission.PostNotifications], 4202);
+            }
+        }
+    }
+
+    protected override void OnNewIntent(Intent? intent)
+    {
+        base.OnNewIntent(intent);
+        if (intent?.Action == OpenChatAction) SwitchPage(Page.Chat);
     }
 
     protected override void OnResume()
@@ -165,8 +190,11 @@ public sealed class MainActivity : Activity
     protected override void OnStop()
     {
         _foreground = false;
-        _turnCts?.Cancel();
-        SaveCurrentSessionBestEffort();
+        Agent.Changed -= QueueRender;
+        Agent.Turn.Changed -= QueueRender;
+        Agent.Approvals.Changed -= QueueRender;
+        DismissApproval();
+        Agent.ViewVisible(false);
         base.OnStop();
     }
 
@@ -177,10 +205,6 @@ public sealed class MainActivity : Activity
         _activityLifetime.Dispose();
         if (OperatingSystem.IsAndroidVersionAtLeast(33) && _settingsBackRegistered && _settingsBackCallback is not null)
             OnBackInvokedDispatcher?.UnregisterOnBackInvokedCallback(_settingsBackCallback);
-        _turnCts?.Cancel();
-        SaveCurrentSessionBestEffort();
-        _disposableClient?.Dispose();
-        _http?.Dispose();
         base.OnDestroy();
     }
 
@@ -226,13 +250,15 @@ public sealed class MainActivity : Activity
         var titleCol = _ui.Column();
         titleCol.AddView(_ui.Label("FuFuJiii", 18, _ui.Colors.Ink, TypefaceStyle.Bold));
         _mode = _ui.Label("离线验证", 12, _ui.Colors.Muted);
+        _mode.SetSingleLine(true);
+        _mode.Ellipsize = TextUtils.TruncateAt.End;
         titleCol.AddView(_mode);
         header.AddView(titleCol, new LinearLayout.LayoutParams(0, -2, 1));
 
-        _historyBtn = _ui.ActionButton("历史", onClick: (_, _) => ShowHistoryDialog());
+        _historyBtn = _ui.ActionButton("项目", onClick: (_, _) => ShowHistoryDialog());
         header.AddView(_historyBtn, _ui.Wrap(8));
 
-        _newChatBtn = new Button(this) { Text = "+" };
+        _newChatBtn = new Button(this) { Text = "+", ContentDescription = "在当前项目中新建对话" };
         _newChatBtn.SetAllCaps(false);
         _newChatBtn.SetTextSize(ComplexUnitType.Sp, 20);
         _newChatBtn.SetTextColor(_ui.Colors.Ink);
@@ -315,6 +341,8 @@ public sealed class MainActivity : Activity
         AddPromptChip("把「明早读书」设为本机监督规则", FuFuJiiiOfflineDemoModel.DemoSupervisionPrompt);
         AddPromptChip("检查沙盒并用 Python 计算 6*7", FuFuJiiiOfflineDemoModel.DemoSandboxPrompt);
         AddPromptChip("查看设备权限、今日使用、Momentum 与 Shizuku", FuFuJiiiOfflineDemoModel.DemoDevicePrompt);
+        AddPromptChip("查看定时提醒", "/reminders");
+        box.AddView(_ui.Label("输入 /remind +15m 起身活动 即可创建本地提醒。", 12.5f, _ui.Colors.Muted), _ui.FillWidth(0, 8));
         return box;
     }
 
@@ -333,10 +361,14 @@ public sealed class MainActivity : Activity
         AddProto(ModelProtocolKind.OpenAiCompatible, "OpenAI Chat Completions");
         AddProto(ModelProtocolKind.OpenAiResponses, "OpenAI Responses");
         AddProto(ModelProtocolKind.AnthropicMessages, "Anthropic Messages");
-
-        card.AddView(_ui.Label("模型端点（HTTP / HTTPS）", 13, _ui.Colors.Muted), _ui.FillWidth(8, 4));
+        AddProto(ModelProtocolKind.GoogleGemini, "Google Gemini");
+        card.AddView(_ui.Label("模型端点（HTTPS 或回环 HTTP）", 13, _ui.Colors.Muted), _ui.FillWidth(8, 4));
         _endpointInput = _ui.InputBox("https://api.openai.com/v1", inputType: InputTypes.ClassText | InputTypes.TextVariationUri);
-        _endpointInput.TextChanged += (_, _) => UpdateModelChooser();
+        _endpointInput.TextChanged += (_, _) =>
+        {
+            ClearCredentialInput();
+            UpdateModelChooser();
+        };
         card.AddView(_endpointInput, _ui.FillWidth(0, 10));
 
         var importRow = _ui.Row();
@@ -364,9 +396,8 @@ public sealed class MainActivity : Activity
         _appendV1Box.CheckedChange += (_, _) => UpdateModelChooser();
         card.AddView(_appendV1Box, _ui.FillWidth(0, 6));
 
-        var storedKey = _host.SecretStore.ReadApiKey() ?? "";
         card.AddView(_ui.Label("API 密钥", 13, _ui.Colors.Muted), _ui.FillWidth(0, 4));
-        _apiKeyInput = _ui.InputBox("填写 API 密钥", storedKey, InputTypes.ClassText | InputTypes.TextVariationPassword);
+        _apiKeyInput = _ui.InputBox("填写 API 密钥", "", InputTypes.ClassText | InputTypes.TextVariationPassword);
         _apiKeyInput.ImportantForAutofill = ImportantForAutofill.No;
         _apiKeyInput.SaveEnabled = false;
         card.AddView(_apiKeyInput, _ui.FillWidth(0, 8));
@@ -374,7 +405,7 @@ public sealed class MainActivity : Activity
         _rememberKeyBox = new CheckBox(this)
         {
             Text = "在本机加密保存密钥",
-            Checked = storedKey.Length > 0,
+            Checked = false,
         };
         _rememberKeyBox.SetTextColor(_ui.Colors.Ink);
         _rememberKeyBox.SetTextSize(ComplexUnitType.Sp, 13f);
@@ -388,23 +419,17 @@ public sealed class MainActivity : Activity
         }
 
         card.AddView(_ui.ActionButton("使用此模型", primary: true, onClick: OnConnectModel), _ui.FillWidth(0, 6));
-        card.AddView(_ui.ActionButton("切回离线验证", onClick: (_, _) =>
+        card.AddView(_ui.ActionButton("切回离线验证", onClick: async (_, _) =>
         {
             if (ModelChangeBlocked()) return;
             try
             {
-                _host.SecretStore.DeactivateConnection();
+                await Agent.ConnectAsync(null, "", true, false);
+                if (_destroyed) return;
+                _settingsStatus.Text = "已切回离线验证模式。";
+                SwitchPage(Page.Chat);
             }
-            catch (IOException ex)
-            {
-                _settingsStatus.Text = ex.Message;
-                return;
-            }
-            SaveCurrentSessionBestEffort();
-            ResetSession(new FuFuJiiiOfflineDemoModel(), "fufujiii-offline-demo", "离线验证");
-            ReleaseModelConnection();
-            _settingsStatus.Text = "已切回离线验证模式。";
-            SwitchPage(Page.Chat);
+            catch (Exception ex) { if (!_destroyed) _settingsStatus.Text = $"切换失败（{ex.GetType().Name}）。"; }
         }), _ui.FillWidth(0, 10));
 
         _settingsStatus = _ui.Label("", 12.5f, _ui.Colors.Mint);
@@ -470,9 +495,20 @@ public sealed class MainActivity : Activity
         return bar;
     }
 
+    private void ClearCredentialInput()
+    {
+        // A credential restored for one provider must not follow edits to its destination.
+        if (_apiKeyInput is null || string.IsNullOrEmpty(_apiKeyInput.Text)) return;
+        _apiKeyInput.Text = "";
+        _rememberKeyBox.Checked = false;
+    }
+
     private void SelectProtocol(ModelProtocolKind kind)
     {
+        if (kind != _selectedProtocol) ClearCredentialInput();
         _selectedProtocol = kind;
+        _appendV1Box.Enabled = kind != ModelProtocolKind.GoogleGemini;
+        if (!_appendV1Box.Enabled) _appendV1Box.Checked = false;
         foreach (var (k, btn) in _protocolButtons)
         {
             var active = k == kind;
@@ -481,6 +517,7 @@ public sealed class MainActivity : Activity
         }
         _endpointInput.Hint = kind switch
         {
+            ModelProtocolKind.GoogleGemini => "https://generativelanguage.googleapis.com/v1beta",
             ModelProtocolKind.AnthropicMessages => "https://api.anthropic.com",
             ModelProtocolKind.OpenAiResponses => "https://api.openai.com/v1",
             _ => "https://api.openai.com/v1",
@@ -499,7 +536,7 @@ public sealed class MainActivity : Activity
         var apiKey = _apiKeyInput.Text?.Trim() ?? "";
         if (modelId.Length == 0)
         {
-            _settingsStatus.Text = "请填写 HTTP/HTTPS 端点和模型 ID。";
+            _settingsStatus.Text = "请填写 HTTPS 或本机回环端点及模型 ID。";
             return;
         }
 
@@ -508,9 +545,9 @@ public sealed class MainActivity : Activity
             var endpoint = FuFuJiiiModelEndpoint.NormalizeBaseUrl(ModelEndpointInput);
             var effective = FuFuJiiiModelEndpoint.NormalizeBaseUrl(endpoint, _appendV1Box.Checked);
             var connection = new StoredModelConnection(endpoint, modelId, _selectedProtocol,
-                _catalogEndpoint == effective ? _providerLabel : "手动配置", _appendV1Box.Checked,
+                CatalogMatches(effective) ? _providerLabel : "手动配置", _appendV1Box.Checked,
                 _tailscaleModelBox?.Checked == true, apiKey.Length != 0, true,
-                _catalogEndpoint == effective ? _modelCatalog : []);
+                CatalogMatches(effective) ? _modelCatalog : []);
             await ActivateModelAsync(connection, apiKey, save: true, rememberKey: _rememberKeyBox.Checked);
         }
         catch (ArgumentException ex)
@@ -521,52 +558,21 @@ public sealed class MainActivity : Activity
 
     private async Task ActivateModelAsync(StoredModelConnection connection, string apiKey, bool save, bool rememberKey = false)
     {
-        HttpClient? candidateHttp = null;
-        IDisposable? candidateClient = null;
         _applyingModel = true;
         try
         {
-            var endpoint = FuFuJiiiModelEndpoint.NormalizeBaseUrl(connection.Endpoint, connection.AppendV1Suffix);
-            var proxy = connection.RouteThroughTailscale ? await _host.Tailscale.CreateModelProxyAsync() : null;
+            await Agent.ConnectAsync(connection, apiKey, save, rememberKey);
             if (_destroyed) return;
-
-            var key = apiKey.Length == 0 ? null : apiKey;
-            var (client, http) = FuFuJiiiModelClientFactory.Create(connection.Protocol, endpoint, key, connection.ModelId, proxy: proxy);
-            candidateClient = client as IDisposable;
-            candidateHttp = http;
-
-            if (save)
-            {
-                _host.SecretStore.SaveConnection(connection, rememberKey ? key : null);
-                UpdateSavedKeyStatus();
-            }
-
-            SaveCurrentSessionBestEffort();
-            ReleaseModelConnection();
-            var route = proxy is null ? new System.Uri(endpoint).Scheme.ToUpperInvariant() : "Tailscale";
-            ResetSession(client, connection.ModelId, $"{connection.ModelId} · {route}");
-            _modelUsesTailscale = proxy is not null;
-            _disposableClient = candidateClient;
-            _http = candidateHttp;
-            candidateClient = null;
-            candidateHttp = null;
+            UpdateSavedKeyStatus();
             _settingsStatus.Text = $"当前使用 {connection.ModelId}";
-            if (save)
-                SwitchPage(Page.Chat);
+            if (save) SwitchPage(Page.Chat);
         }
         catch (Exception ex)
         {
-            if (!_destroyed)
-                _settingsStatus.Text = $"无法启用模型：{ex.Message}";
+            if (!_destroyed) _settingsStatus.Text = $"无法启用模型（{ex.GetType().Name}），请检查连接配置。";
         }
-        finally
-        {
-            _applyingModel = false;
-            candidateClient?.Dispose();
-            candidateHttp?.Dispose();
-        }
+        finally { _applyingModel = false; }
     }
-
     private void ImportMinisConfig()
     {
         if (ModelChangeBlocked()) return;
@@ -623,6 +629,7 @@ public sealed class MainActivity : Activity
         _appendV1Box.Checked = config.AppendV1Suffix;
         _endpointInput.Text = config.CustomBaseUrl ?? config.EffectiveBaseUrl;
         _catalogEndpoint = config.EffectiveBaseUrl;
+        _catalogProtocol = config.Protocol;
         _modelCatalog = config.Models;
         _modelIdInput.Text = _modelCatalog.FirstOrDefault(model => !model.IsHidden)?.ModelId ?? "";
         _apiKeyInput.Text = config.ApiKey ?? "";
@@ -647,13 +654,16 @@ public sealed class MainActivity : Activity
             if (_destroyed || protocol != _selectedProtocol
                 || endpoint != FuFuJiiiModelEndpoint.NormalizeBaseUrl(ModelEndpointInput, _appendV1Box.Checked))
                 return;
-            var saved = _catalogEndpoint == endpoint
+            var saved = CatalogMatches(endpoint)
                 ? _modelCatalog.ToDictionary(model => model.ModelId, StringComparer.Ordinal)
                 : new Dictionary<string, MinisModelEntry>(StringComparer.Ordinal);
             foreach (var model in catalog)
-                saved.TryAdd(model.ModelId, model);
+                saved[model.ModelId] = saved.TryGetValue(model.ModelId, out var oldModel)
+                    ? model with { IsHidden = oldModel.IsHidden, DisplayName = oldModel.DisplayName } : model;
+            if (!CatalogMatches(endpoint)) _providerLabel = "手动配置";
             _modelCatalog = saved.Values.ToArray();
             _catalogEndpoint = endpoint;
+            _catalogProtocol = protocol;
             UpdateModelChooser();
             _catalogStatus.Text = $"网关返回 {catalog.Count} 个模型。";
         }
@@ -668,7 +678,7 @@ public sealed class MainActivity : Activity
         }
     }
 
-    private async void RestoreModelSettings()
+    private void RestoreModelSettings()
     {
         var stored = _host.SecretStore.ReadConnection();
         if (stored?.Endpoint is null || string.IsNullOrWhiteSpace(stored.ModelId))
@@ -676,25 +686,21 @@ public sealed class MainActivity : Activity
         try
         {
             _catalogEndpoint = FuFuJiiiModelEndpoint.NormalizeBaseUrl(stored.Endpoint, stored.AppendV1Suffix);
+            _catalogProtocol = stored.Protocol;
             _providerLabel = stored.ProviderLabel;
             _modelCatalog = stored.Models ?? [];
             SelectProtocol(stored.Protocol);
             _appendV1Box.Checked = stored.AppendV1Suffix;
             _endpointInput.Text = stored.Endpoint;
+            _apiKeyInput.Text = _host.SecretStore.ReadApiKey() ?? "";
+            _rememberKeyBox.Checked = !string.IsNullOrEmpty(_apiKeyInput.Text);
             _modelIdInput.Text = stored.ModelId;
             if (_tailscaleModelBox is not null)
                 _tailscaleModelBox.Checked = stored.RouteThroughTailscale;
             UpdateModelChooser();
             _catalogStatus.Text = $"已恢复 {_providerLabel} 配置。";
-            if (!stored.Active)
-                return;
-            var apiKey = _apiKeyInput.Text ?? "";
-            if (stored.RequiresKey && apiKey.Length == 0)
-            {
+            if (stored.Active && stored.RequiresKey && string.IsNullOrEmpty(_apiKeyInput.Text))
                 _settingsStatus.Text = "请重新填写 API 密钥，再启用此模型。";
-                return;
-            }
-            await ActivateModelAsync(stored, apiKey, save: false);
         }
         catch (ArgumentException)
         {
@@ -717,7 +723,7 @@ public sealed class MainActivity : Activity
             return [];
         try
         {
-            if (_catalogEndpoint == FuFuJiiiModelEndpoint.NormalizeBaseUrl(ModelEndpointInput, _appendV1Box.Checked))
+            if (CatalogMatches(FuFuJiiiModelEndpoint.NormalizeBaseUrl(ModelEndpointInput, _appendV1Box.Checked)))
                 return _modelCatalog.Where(model => !model.IsHidden).ToArray();
         }
         catch (ArgumentException)
@@ -737,14 +743,17 @@ public sealed class MainActivity : Activity
             string.Equals(model.DisplayName, model.ModelId, StringComparison.Ordinal)
                 ? model.ModelId
                 : $"{model.DisplayName}\n{model.ModelId}").ToArray();
-        new AlertDialog.Builder(this)
-            .SetTitle("选择模型")
+        new AlertDialog.Builder(this)!
+            .SetTitle("选择模型")!
             .SetItems(labels, (_, args) =>
             {
-                _modelIdInput.Text = models[args.Which].ModelId;
-                _catalogStatus.Text = $"已选择 {models[args.Which].DisplayName}。";
-            })
-            .SetNegativeButton("关闭", (_, _) => { })
+                var model = models[args.Which];
+                _modelIdInput.Text = model.ModelId;
+                var context = model.ContextLength is > 0 ? $"上下文 {model.ContextLength:N0}" : "上下文未知";
+                var images = model.SupportsImages switch { true => "支持图片", false => "不支持图片", null => "图片能力未知" };
+                _catalogStatus.Text = $"{model.DisplayName} · {context} · {images}";
+            })!
+            .SetNegativeButton("关闭", (_, _) => { })!
             .Show();
     }
 
@@ -755,34 +764,22 @@ public sealed class MainActivity : Activity
             _settingsStatus.Text = "模型配置处理中。";
             return true;
         }
-        if (_turnCts is null) return false;
+        if (_loaded && !Agent.Turn.Running) return false;
         _settingsStatus.Text = "请等本轮回复结束，或在对话页停止生成后再切换模型。";
         return true;
     }
 
-    private void ReleaseModelConnection()
+    private async Task<bool> DisconnectTailscaleModel()
     {
-        _disposableClient?.Dispose();
-        _http?.Dispose();
-        _disposableClient = null;
-        _http = null;
-        _modelUsesTailscale = false;
-    }
-
-    private bool DisconnectTailscaleModel()
-    {
-        if (_applyingModel || (_modelUsesTailscale && _turnCts is not null))
-            return false;
-        if (_modelUsesTailscale)
+        if (ModelChangeBlocked()) return false;
+        if (Agent.UsesTailscale)
         {
-            SaveCurrentSessionBestEffort();
-            ReleaseModelConnection();
-            ResetSession(new FuFuJiiiOfflineDemoModel(), "fufujiii-offline-demo", "离线验证");
-            _settingsStatus.Text = "Tailscale 已断开。重新连接节点后可再次使用该模型。";
+            try { await Agent.ConnectAsync(null, "", false, false); }
+            catch (Exception) { return false; }
+            if (!_destroyed) _settingsStatus.Text = "Tailscale 已断开。重新连接节点后可再次使用该模型。";
         }
         return true;
     }
-
     private void SwitchPage(Page page)
     {
         if (page != Page.Settings && _selectedPage == Page.Settings)
@@ -807,183 +804,6 @@ public sealed class MainActivity : Activity
             _settings.Refresh();
     }
 
-    private void ResetSession(IPureModelClient model, string modelId, string subtitle, AgentSessionRecord? restored = null)
-    {
-        _turnCts?.Cancel();
-        _activeModel = model;
-        _activeModelId = modelId;
-        _mode.Text = subtitle;
-        _session = new FuFuJiiiAgentSession(
-            model,
-            modelId,
-            _host.CreateToolRunner(),
-            ConfirmProposalOnUiAsync,
-            onToolResult: r => RunOnUiThread(() => UpdateToolCard(r)),
-            restored: restored);
-
-        _messages.RemoveAllViews();
-        _toolCards.Clear();
-        _assistantBubble = null;
-        if (restored is { Messages.Count: > 0 })
-        {
-            _welcome.Visibility = ViewStates.Gone;
-            foreach (var msg in restored.Messages)
-            {
-                if (msg.Role == "user")
-                    AddUserBubble(msg.Content);
-                else if (msg.Role == "assistant")
-                    AddAssistantBubble(msg.Content);
-                else if (msg.Role == "tool")
-                    AddStaticToolBubble(msg.ToolName ?? "tool", msg.ToolOk == true, msg.Content);
-            }
-        }
-        else
-        {
-            _welcome.Visibility = ViewStates.Visible;
-        }
-        SetRunning(false);
-    }
-
-    private void StartNewConversation()
-    {
-        SaveCurrentSessionBestEffort();
-        ResetSession(_activeModel, _activeModelId, _mode.Text ?? "离线验证");
-    }
-
-    private void ShowHistoryDialog()
-    {
-        if (_turnCts is not null)
-        {
-            Toast.MakeText(this, "请先结束当前对话回合。", ToastLength.Short)?.Show();
-            return;
-        }
-
-        SaveCurrentSessionBestEffort();
-        var sessions = _host.SessionStore.ListSessions();
-        if (sessions.Count == 0)
-        {
-            Toast.MakeText(this, "暂无本地历史会话。", ToastLength.Short)?.Show();
-            return;
-        }
-        var labels = sessions.Select(s => $"{s.Title}（{s.Messages.Count} 条）").ToArray();
-        new AlertDialog.Builder(this)
-            .SetTitle("本机历史会话")
-            .SetItems(labels, (_, args) =>
-            {
-                var selected = sessions[args.Which];
-                ResetSession(_activeModel, _activeModelId, _mode.Text ?? "离线验证", selected);
-                SwitchPage(Page.Chat);
-            })
-            .SetNegativeButton("关闭", (_, _) => { })
-            .Show();
-    }
-
-    private void OnSendOrStop(object? sender, EventArgs e)
-    {
-        if (_turnCts is not null)
-        {
-            _turnCts.Cancel();
-            return;
-        }
-        SendCurrentInput();
-    }
-
-    private void SendCurrentInput()
-    {
-        var text = _input.Text?.Trim() ?? "";
-        if (text.Length == 0 || _turnCts is not null || _applyingModel)
-            return;
-
-        _input.Text = "";
-        _welcome.Visibility = ViewStates.Gone;
-        AddUserBubble(text);
-        _streamedText.Clear();
-        _assistantBubble = null;
-        SetRunning(true);
-
-        var cts = new CancellationTokenSource();
-        _turnCts = cts;
-        var callbacks = new NativeAgentCallbacks
-        {
-            Stream = new ModelStreamCallbacks
-            {
-                OnTextDelta = delta => RunOnUiThread(() => AppendAssistantDelta(delta)),
-            },
-            OnToolStarting = call => RunOnUiThread(() => EnsureToolCard(call.Id, call.Name)),
-        };
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                var result = await _session.SendAsync(text, callbacks, cts.Token).ConfigureAwait(false);
-                SaveCurrentSessionBestEffort();
-                RunOnUiThread(() =>
-                {
-                    if (_assistantBubble is null && !string.IsNullOrWhiteSpace(result.Response.Text))
-                        AddAssistantBubble(result.Response.Text);
-                    SetRunning(false);
-                    _workspace.RefreshAll();
-                });
-            }
-            catch (System.OperationCanceledException)
-            {
-                RunOnUiThread(() =>
-                {
-                    AddAssistantBubble("已停止当前生成。");
-                    SetRunning(false);
-                });
-            }
-            catch (Exception ex)
-            {
-                RunOnUiThread(() =>
-                {
-                    AddAssistantBubble($"执行失败：{ex.Message}");
-                    SetRunning(false);
-                });
-            }
-        });
-    }
-
-    private Task<ProposalDecision> ConfirmProposalOnUiAsync(AgentActionProposal proposal, CancellationToken ct)
-    {
-        var tcs = new TaskCompletionSource<ProposalDecision>(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var cancelReg = ct.Register(() => tcs.TrySetCanceled(ct));
-
-        RunOnUiThread(() =>
-        {
-            if (_destroyed || !_foreground)
-            {
-                tcs.TrySetResult(ProposalDecision.Rejected);
-                return;
-            }
-
-            var argsPretty = JsonSerializer.Serialize(proposal.Arguments, FuFuJiiiJson.Compact);
-            if (argsPretty.Length > 360) argsPretty = argsPretty[..360] + "…";
-            var riskText = proposal.Risk == AgentToolRisk.Permission ? "系统权限入口" : "本机写操作";
-            var body = $"类型：{riskText}\n工具：{proposal.ToolName}\n说明：{proposal.Summary}\n参数：{argsPretty}\n\n确认令牌将在 2 分钟后失效。";
-
-            var dialog = new AlertDialog.Builder(this)
-                .SetTitle("需要机主确认")
-                .SetMessage(body)
-                .SetCancelable(true)
-                .SetPositiveButton("允许执行", (_, _) => tcs.TrySetResult(ProposalDecision.Approved))
-                .SetNegativeButton("拒绝", (_, _) => tcs.TrySetResult(ProposalDecision.Rejected))
-                .Create()!;
-
-            dialog.CancelEvent += (_, _) => tcs.TrySetResult(ProposalDecision.Rejected);
-            dialog.Show();
-
-            _ = Task.Delay(TimeSpan.FromMilliseconds(AgentToolRunner.ProposalTtlMs), ct).ContinueWith(_ =>
-            {
-                if (tcs.TrySetResult(ProposalDecision.Expired))
-                    RunOnUiThread(() => { try { dialog.Dismiss(); } catch { } });
-            }, TaskScheduler.Default);
-        });
-
-        return tcs.Task;
-    }
-
     private void AddUserBubble(string text)
     {
         var wrap = _ui.Row();
@@ -993,7 +813,6 @@ public sealed class MainActivity : Activity
         bubble.SetPadding(_ui.Dp(14), _ui.Dp(10), _ui.Dp(14), _ui.Dp(10));
         wrap.AddView(bubble, new LinearLayout.LayoutParams(-2, -2) { LeftMargin = _ui.Dp(48), BottomMargin = _ui.Dp(10) });
         _messages.AddView(wrap, _ui.FillWidth());
-        ScrollToBottom();
     }
 
     private void AddAssistantBubble(string text)
@@ -1002,46 +821,6 @@ public sealed class MainActivity : Activity
         bubble.SetLineSpacing(0, 1.28f);
         bubble.SetPadding(_ui.Dp(4), _ui.Dp(6), _ui.Dp(4), _ui.Dp(12));
         _messages.AddView(bubble, _ui.FillWidth());
-        ScrollToBottom();
-    }
-
-    private void AppendAssistantDelta(string delta)
-    {
-        if (string.IsNullOrEmpty(delta)) return;
-        _streamedText.Append(delta);
-        if (_assistantBubble is null)
-        {
-            _assistantBubble = _ui.Label(_streamedText.ToString(), 15f, _ui.Colors.Ink);
-            _assistantBubble.SetLineSpacing(0, 1.28f);
-            _assistantBubble.SetPadding(_ui.Dp(4), _ui.Dp(6), _ui.Dp(4), _ui.Dp(12));
-            _messages.AddView(_assistantBubble, _ui.FillWidth());
-        }
-        else
-        {
-            _assistantBubble.Text = _streamedText.ToString();
-        }
-        ScrollToBottom();
-    }
-
-    private void EnsureToolCard(string toolCallId, string toolName)
-    {
-        if (_toolCards.ContainsKey(toolCallId)) return;
-        var card = _ui.Label($"⚙ {toolName} · 执行中…", 12.5f, _ui.Colors.Muted);
-        card.Background = _ui.Pill(_ui.Colors.Surface, 14, _ui.Colors.Hairline);
-        card.SetPadding(_ui.Dp(12), _ui.Dp(8), _ui.Dp(12), _ui.Dp(8));
-        _messages.AddView(card, _ui.FillWidth(0, 8));
-        _toolCards[toolCallId] = card;
-        ScrollToBottom();
-    }
-
-    private void UpdateToolCard(AgentToolResult result)
-    {
-        EnsureToolCard(result.ToolCallId, result.ToolName);
-        var card = _toolCards[result.ToolCallId];
-        var mark = result.Ok ? "✓" : "✗";
-        card.Text = $"{mark} {result.ToolName} · {result.Summary}";
-        card.SetTextColor(result.Ok ? _ui.Colors.Mint : _ui.Colors.DangerText);
-        ScrollToBottom();
     }
 
     private void AddStaticToolBubble(string toolName, bool ok, string summary)
@@ -1054,31 +833,15 @@ public sealed class MainActivity : Activity
 
     private void SetRunning(bool running)
     {
-        if (!running)
-        {
-            _turnCts?.Dispose();
-            _turnCts = null;
-        }
         _actionBtn.Text = running ? "■" : "↑";
+        _actionBtn.Enabled = running || Agent.Ready;
         _status.Visibility = running ? ViewStates.Visible : ViewStates.Gone;
         _status.Text = running ? "正在处理本机工具与生成答复…" : "";
-        _newChatBtn.Enabled = !running;
-        _historyBtn.Enabled = !running;
+        _newChatBtn.Enabled = _loaded && !running;
+        _historyBtn.Enabled = _loaded && !running;
     }
 
     private void ScrollToBottom() => _scroll.Post(() => _scroll.FullScroll(FocusSearchDirection.Down));
-
-    private void SaveCurrentSessionBestEffort()
-    {
-        try
-        {
-            if (_session.PersistedMessages.Count > 0)
-                _host.SessionStore.SaveSession(_session.ToRecord());
-        }
-        catch
-        {
-        }
-    }
 
     [System.Runtime.Versioning.SupportedOSPlatform("android30.0")]
     private sealed class ChatInsets(int side, int topPad, int bottomPad) : Java.Lang.Object, View.IOnApplyWindowInsetsListener

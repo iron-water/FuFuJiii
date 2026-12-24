@@ -75,7 +75,7 @@ public sealed class AgentToolRunner
         {
             if (_executing || _activeProposal is not null)
             {
-                if (_activeProposal is not null && _clock() > _activeProposal.ExpiresAtMs)
+                if (_activeProposal is not null && _clock() >= _activeProposal.ExpiresAtMs)
                 {
                     _activeProposal = null;
                     _activeSupervisionBaseVersion = null;
@@ -127,7 +127,7 @@ public sealed class AgentToolRunner
 
             proposal = _activeProposal;
             supVersion = _activeSupervisionBaseVersion;
-            if (_clock() > proposal.ExpiresAtMs)
+            if (_clock() >= proposal.ExpiresAtMs)
             {
                 _activeProposal = null;
                 _activeSupervisionBaseVersion = null;
@@ -139,14 +139,12 @@ public sealed class AgentToolRunner
             _executing = true;
         }
 
-        if (!await _writeLock.WaitAsync(0, ct).ConfigureAwait(false))
-        {
-            lock (_proposalGate) _executing = false;
-            return new AgentToolResult(proposal.ToolCallId, proposal.ToolName, false, "rejected", "已有写操作正在执行。", new Dictionary<string, object?>(), "write_busy");
-        }
-
+        var acquired = false;
         try
         {
+            acquired = await _writeLock.WaitAsync(0, ct).ConfigureAwait(false);
+            if (!acquired)
+                return new AgentToolResult(proposal.ToolCallId, proposal.ToolName, false, "rejected", "已有写操作正在执行。", new Dictionary<string, object?>(), "write_busy");
             var (currentBaseline, _) = await CaptureBaselineAsync(proposal.ToolName, ct).ConfigureAwait(false);
             if (!string.Equals(currentBaseline, proposal.BaselineFingerprint, StringComparison.Ordinal))
             {
@@ -170,7 +168,7 @@ public sealed class AgentToolRunner
                 _activeSupervisionBaseVersion = null;
                 _executing = false;
             }
-            _writeLock.Release();
+            if (acquired) _writeLock.Release();
         }
     }
 

@@ -4,6 +4,8 @@ using Android.Views;
 using Android.Widget;
 using FuFuJiii.Android.Device;
 using FuFuJiii.Android.Supervision;
+using FuFuJiii.Core.Agent;
+using FuFuJiii.Core.Shizuku;
 using FuFuJiii.Core.Supervision;
 
 namespace FuFuJiii.Android;
@@ -44,6 +46,8 @@ internal sealed class WorkspacePageController
     private TextView _focusStatus = null!;
     private Button _focusToggleBtn = null!;
     private TextView _backupStatus = null!;
+    private Button _backupBtn = null!;
+    private bool _backupBusy;
 
     private TextView _replyBadge = null!;
     private LinearLayout _replyList = null!;
@@ -51,6 +55,8 @@ internal sealed class WorkspacePageController
     private TextView _permSummary = null!;
     private TextView _shizukuSummary = null!;
     private TextView _usageSummary = null!;
+    private Button _shizukuAuthBtn = null!;
+    private bool _shizukuBusy;
 
     public ScrollView RootView { get; }
 
@@ -177,9 +183,9 @@ internal sealed class WorkspacePageController
 
         var row = _ui.Row();
         _focusToggleBtn = _ui.ActionButton("开始 25 分钟专注", primary: true, onClick: OnToggleFocus);
-        var backupBtn = _ui.ActionButton("导出 SQLite 备份", onClick: OnExportBackup);
+        _backupBtn = _ui.ActionButton("导出 SQLite 备份", onClick: OnExportBackup);
         row.AddView(_focusToggleBtn, _ui.Wrap(8));
-        row.AddView(backupBtn, _ui.Wrap(0));
+        row.AddView(_backupBtn, _ui.Wrap(0));
         card.AddView(row, _ui.FillWidth(0, 6));
 
         _backupStatus = _ui.Label("数据库：fufujiii_wellbeing.db（支持原子校验备份与失败回滚）", 12f, _ui.Colors.Muted);
@@ -222,7 +228,8 @@ internal sealed class WorkspacePageController
         card.AddView(row1, _ui.FillWidth(0, 8));
 
         var row2 = _ui.Row();
-        row2.AddView(_ui.ActionButton("Shizuku 授权", onClick: OnRequestShizuku), _ui.Wrap(8));
+        _shizukuAuthBtn = _ui.ActionButton("Shizuku 授权", onClick: OnRequestShizuku);
+        row2.AddView(_shizukuAuthBtn, _ui.Wrap(8));
         row2.AddView(_ui.ActionButton("刷新快照", primary: true, onClick: (_, _) => RefreshAll()), _ui.Wrap(0));
         card.AddView(row2, _ui.FillWidth());
         return card;
@@ -364,8 +371,16 @@ internal sealed class WorkspacePageController
     private void OnToggleSupervision(object? sender, EventArgs e)
     {
         var next = !_host.SupervisionStore.GetSnapshot().Enabled;
-        _host.SupervisionStore.SetEnabled(next);
-        AndroidSupervisionService.SyncServiceState(_activity, next);
+        try
+        {
+            _host.SupervisionStore.SetEnabled(next);
+            // This switch only syncs supervision state; it must never stop the host's persistent service.
+            AndroidSupervisionService.SyncServiceState(_activity, next);
+        }
+        catch (Exception ex)
+        {
+            Toast.MakeText(_activity, $"无法更新监督开关：{ex.Message}", ToastLength.Short)?.Show();
+        }
         RefreshSupervisionUi();
     }
 
@@ -501,32 +516,51 @@ internal sealed class WorkspacePageController
 
     private void OnToggleFocus(object? sender, EventArgs e)
     {
-        var snap = _host.WellbeingStore.GetSnapshot();
-        if (snap.ActiveFocusSession is not null)
+        try
         {
-            var stopped = _host.WellbeingStore.StopFocusSession();
-            if (stopped is not null) _host.WellbeingDatabase.RecordFocusEvent(stopped, "stopped");
+            var snap = _host.WellbeingStore.GetSnapshot();
+            if (snap.ActiveFocusSession is not null)
+            {
+                var stopped = _host.WellbeingStore.StopFocusSession();
+                if (stopped is not null) _host.WellbeingDatabase.RecordFocusEvent(stopped, "stopped");
+            }
+            else
+            {
+                var started = _host.WellbeingStore.StartFocusSession("深度专注", 25, []);
+                _host.WellbeingDatabase.RecordFocusEvent(started, "started");
+            }
         }
-        else
+        catch (Exception ex)
         {
-            var started = _host.WellbeingStore.StartFocusSession("深度专注", 25, []);
-            _host.WellbeingDatabase.RecordFocusEvent(started, "started");
+            Toast.MakeText(_activity, $"更新专注时段失败：{ex.Message}", ToastLength.Short)?.Show();
         }
         RefreshFocusUi();
     }
 
-    private void OnExportBackup(object? sender, EventArgs e)
+    private async void OnExportBackup(object? sender, EventArgs e)
     {
+        if (_backupBusy) return;
+        _backupBusy = true;
+        _backupBtn.Enabled = false;
+        _backupStatus.Text = "正在创建 SQLite 备份…";
+        _backupStatus.SetTextColor(_ui.Colors.Muted);
         try
         {
-            var dest = _host.WellbeingDatabase.ExportSnapshotBackup();
+            var dest = await Task.Run(() => _host.WellbeingDatabase.ExportSnapshotBackup());
+            if (!IsActivityAlive()) return;
             _backupStatus.Text = $"✓ 已原子导出 SQLite 备份：{System.IO.Path.GetFileName(dest)}";
             _backupStatus.SetTextColor(_ui.Colors.Mint);
         }
         catch (Exception ex)
         {
+            if (!IsActivityAlive()) return;
             _backupStatus.Text = $"备份失败：{ex.Message}";
             _backupStatus.SetTextColor(_ui.Colors.DangerText);
+        }
+        finally
+        {
+            _backupBusy = false;
+            if (IsActivityAlive()) _backupBtn.Enabled = true;
         }
     }
 
@@ -563,33 +597,101 @@ internal sealed class WorkspacePageController
         }
     }
 
-    private void OnRequestShizuku(object? sender, EventArgs e)
+    private async void OnRequestShizuku(object? sender, EventArgs e)
     {
-        var ok = _host.Shizuku.RequestPermission();
-        Toast.MakeText(_activity, ok ? "已发起 Shizuku 授权请求。" : "未检测到运行中的 Shizuku 服务。", ToastLength.Short)?.Show();
-        RefreshDeviceAndShizukuAsync();
+        if (_shizukuBusy) return;
+        _shizukuBusy = true;
+        _shizukuAuthBtn.Enabled = false;
+        try
+        {
+            var snapshot = await _host.Shizuku.RequestPermissionAsync(_activity, CancellationToken.None);
+            if (!IsActivityAlive()) return;
+            ApplyShizukuSummary(snapshot);
+            var message = snapshot.PermissionGranted == true
+                ? "Shizuku 授权已允许。"
+                : snapshot.State switch
+                {
+                    "permissionRequired" => "尚未获得 Shizuku 授权，请检查管理器中的授权状态。",
+                    "unsupported" => "当前 Shizuku 服务版本不受支持。",
+                    "notInstalled" => "未安装 Shizuku 管理器。",
+                    "notRunning" => "未检测到运行中的 Shizuku 服务。",
+                    "error" => "Shizuku 服务状态异常。",
+                    _ => "尚未检测到可用的 Shizuku 授权。",
+                };
+            Toast.MakeText(_activity, message, ToastLength.Short)?.Show();
+        }
+        catch (Exception ex)
+        {
+            if (!IsActivityAlive()) return;
+            var reason = ex.Message switch
+            {
+                "busy" => "Shizuku 正忙，请稍后再试。",
+                "timeout" => "等待 Shizuku 确认超时。",
+                "unavailable" => "Shizuku 服务暂不可用。",
+                _ => ex.Message,
+            };
+            _shizukuSummary.Text = $"Shizuku 授权请求失败：{reason}";
+            Toast.MakeText(_activity, $"Shizuku 授权请求失败：{reason}", ToastLength.Short)?.Show();
+        }
+        finally
+        {
+            _shizukuBusy = false;
+            if (IsActivityAlive()) _shizukuAuthBtn.Enabled = true;
+            RefreshDeviceAndShizukuAsync();
+        }
     }
+
+    private void ApplyShizukuSummary(ShizukuSnapshot shz)
+    {
+        var permission = shz.PermissionGranted switch { true => "已授权", false => "未授权", _ => "未知" };
+        _shizukuSummary.Text = $"Shizuku：{shz.State}（管理器={(shz.ManagerInstalled ? "已装" : "未装")}，版本={shz.BackendVersion?.ToString() ?? "-"}，UID={shz.BackendUid?.ToString() ?? "-"}，授权={permission}）";
+    }
+
+    private bool IsActivityAlive() => !_activity.IsFinishing && !_activity.IsDestroyed;
 
     private void RefreshDeviceAndShizukuAsync()
     {
         _ = Task.Run(async () =>
         {
-            var dev = await _host.DeviceStatus.GetDeviceStatusAsync().ConfigureAwait(false);
-            var shz = await _host.Shizuku.GetStatusAsync().ConfigureAwait(false);
-            var usage = await _host.UsageStats.GetTodayUsageAsync().ConfigureAwait(false);
+            DeviceStatusSnapshot? dev = null;
+            string? devError = null;
+            ShizukuSnapshot? shz = null;
+            string? shzError = null;
+            UsageTodaySnapshot? usage = null;
+            string? usageError = null;
+            try { dev = await _host.DeviceStatus.GetDeviceStatusAsync().ConfigureAwait(false); }
+            catch (Exception ex) { devError = ex.Message; }
+            try { shz = await _host.Shizuku.GetStatusAsync().ConfigureAwait(false); }
+            catch (Exception ex) { shzError = ex.Message; }
+            try { usage = await _host.UsageStats.GetTodayUsageAsync().ConfigureAwait(false); }
+            catch (Exception ex) { usageError = ex.Message; }
+
+            if (!IsActivityAlive()) return;
             _activity.RunOnUiThread(() =>
             {
+                if (!IsActivityAlive()) return;
                 static string Flag(bool v) => v ? "✓" : "✗";
-                _permSummary.Text = $"权限：使用情况 {Flag(dev.UsageAccessGranted)} · 通知 {Flag(dev.NotificationsGranted)} · 悬浮窗 {Flag(dev.OverlayGranted)} · 精确闹钟 {Flag(dev.ExactAlarmsGranted)}";
-                _shizukuSummary.Text = $"Shizuku：{shz.State}（管理器={(shz.ManagerInstalled ? "已装" : "未装")}，版本={shz.BackendVersion?.ToString() ?? "-"}，UID={shz.BackendUid?.ToString() ?? "-"}）";
-                if (!usage.PermissionGranted)
-                    _usageSummary.Text = "今日使用：需先授予「使用情况访问权限」。";
-                else
+                if (dev is not null)
+                    _permSummary.Text = $"权限：使用情况 {Flag(dev.UsageAccessGranted)} · 通知 {Flag(dev.NotificationsGranted)} · 悬浮窗 {Flag(dev.OverlayGranted)} · 精确闹钟 {Flag(dev.ExactAlarmsGranted)}";
+                else if (devError is not null)
+                    _permSummary.Text = $"权限状态读取失败：{devError}";
+                if (shz is not null)
+                    ApplyShizukuSummary(shz);
+                else if (shzError is not null)
+                    _shizukuSummary.Text = $"Shizuku 状态读取失败：{shzError}";
+                if (usage is not null)
                 {
-                    var mins = usage.TotalScreenTimeMs / 60_000;
-                    var topStr = string.Join("、", usage.TopApps.Take(3).Select(a => $"{a.Label} {a.ScreenTimeMs / 60_000}m"));
-                    _usageSummary.Text = $"今日屏幕使用：{mins} 分钟" + (topStr.Length > 0 ? $"（{topStr}）" : "");
+                    if (!usage.PermissionGranted)
+                        _usageSummary.Text = "今日使用：需先授予「使用情况访问权限」。";
+                    else
+                    {
+                        var mins = usage.TotalScreenTimeMs / 60_000;
+                        var topStr = string.Join("、", usage.TopApps.Take(3).Select(a => $"{a.Label} {a.ScreenTimeMs / 60_000}m"));
+                        _usageSummary.Text = $"今日屏幕使用：{mins} 分钟" + (topStr.Length > 0 ? $"（{topStr}）" : "");
+                    }
                 }
+                else if (usageError is not null)
+                    _usageSummary.Text = $"今日使用读取失败：{usageError}";
             });
         });
     }

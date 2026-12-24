@@ -162,10 +162,13 @@ public sealed class ManagerSandboxPort : IAgentSandboxPort
     private readonly SandboxManagerCore _manager;
     public string SessionId { get; }
 
-    public ManagerSandboxPort(SandboxManagerCore manager, string? sessionId = null)
+    public string ProjectId { get; }
+
+    public ManagerSandboxPort(SandboxManagerCore manager, string sessionId, string projectId)
     {
         _manager = manager;
-        SessionId = sessionId ?? Guid.NewGuid().ToString();
+        SessionId = sessionId;
+        ProjectId = projectId;
     }
 
     public Task<SandboxStatus> GetStatusAsync(CancellationToken ct = default) => Task.FromResult(_manager.GetStatus());
@@ -173,13 +176,15 @@ public sealed class ManagerSandboxPort : IAgentSandboxPort
 
     public async Task<LedgerEntry> ExecuteAsync(string executionId, IReadOnlyList<string> argv, string cwd, long timeoutMs, CancellationToken ct = default)
     {
-        var entry = _manager.StartExecution(SessionId, executionId, argv, cwd, timeoutMs);
+        ct.ThrowIfCancellationRequested();
+        var entry = _manager.StartExecution(SessionId, executionId, argv, cwd, timeoutMs, ProjectId);
         var deadline = DateTimeOffset.UtcNow.AddMilliseconds(timeoutMs + 65_000);
         while (!entry.IsTerminal)
         {
             if (ct.IsCancellationRequested || DateTimeOffset.UtcNow > deadline)
                 return await CancelAsync(executionId, CancellationToken.None).ConfigureAwait(false);
-            await Task.Delay(50, ct).ConfigureAwait(false);
+            // Cancellation must reach the process supervisor even if it arrives during the wait.
+            await Task.Delay(50, CancellationToken.None).ConfigureAwait(false);
             entry = _manager.GetExecution(SessionId, executionId);
         }
         return entry;

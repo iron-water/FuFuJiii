@@ -1,269 +1,119 @@
+using Android.App;
 using Android.Content;
 using Android.Content.PM;
-using Android.Database;
 using Android.OS;
 using FuFuJiii.Core.Agent;
 using FuFuJiii.Core.Shizuku;
-using Uri = Android.Net.Uri;
+using Bridge = FuFuJiii.Android.Shizuku.Interop.ShizukuBridge;
 
 namespace FuFuJiii.Android.Shizuku;
 
-[ContentProvider(
-    ["${applicationId}.shizuku"],
-    Name = "io.fufujiii.dotnet.preview.AndroidShizukuProvider",
-    Enabled = true,
-    Exported = true,
-    MultiProcess = false,
-    Permission = "android.permission.INTERACT_ACROSS_USERS_FULL")]
-public sealed class AndroidShizukuProvider : ContentProvider
+// The agent port exposes only GetStatusAsync. Mutations require a resumed Activity.
+internal sealed class AndroidShizukuClient : IAgentShizukuPort
 {
-    internal const string MethodSendBinder = "sendBinder";
-    internal const string MethodGetBinder = "getBinder";
-    internal const string ExtraBinder = "moe.shizuku.privileged.api.intent.extra.BINDER";
+    private readonly Context _context;
+    private readonly Func<string, bool> _checkLocalCapabilityGranted;
+    private readonly SemaphoreSlim _readers = new(2, 2);
+    private readonly SemaphoreSlim _mutation = new(1, 1);
 
-    private static readonly object BinderGate = new();
-    private static IBinder? _serviceBinder;
-
-    public static IBinder? CurrentBinder
+    public AndroidShizukuClient(Context context, Func<string, bool> checkLocalCapabilityGranted)
     {
-        get { lock (BinderGate) return _serviceBinder; }
+        _context = context.ApplicationContext ?? context;
+        _checkLocalCapabilityGranted = checkLocalCapabilityGranted;
+        Bridge.Observe(_context);
     }
-
-    internal static void SetBinder(IBinder? binder)
-    {
-        lock (BinderGate)
-            _serviceBinder = binder;
-    }
-
-    public override bool OnCreate() => true;
-
-    public override Bundle? Call(string method, string? arg, Bundle? extras)
-    {
-        if (method == MethodSendBinder && extras is not null)
-        {
-            var binder = ExtractBinder(extras);
-            if (binder is not null)
-                SetBinder(binder);
-            return new Bundle();
-        }
-        if (method == MethodGetBinder)
-        {
-            var reply = new Bundle();
-            var binder = CurrentBinder;
-            if (binder is not null)
-                reply.PutBinder(ExtraBinder, binder);
-            return reply;
-        }
-        return null;
-    }
-
-    private static IBinder? ExtractBinder(Bundle extras)
-    {
-        var direct = extras.GetBinder(ExtraBinder);
-        if (direct is not null)
-            return direct;
-        try
-        {
-            extras.ClassLoader = Java.Lang.ClassLoader.SystemClassLoader;
-            return extras.GetBinder("binder");
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    public override int Delete(Uri uri, string? selection, string[]? selectionArgs) => 0;
-    public override string? GetType(Uri uri) => null;
-    public override Uri? Insert(Uri uri, ContentValues? values) => null;
-    public override ICursor? Query(Uri uri, string[]? projection, string? selection, string[]? selectionArgs, string? sortOrder) => null;
-    public override int Update(Uri uri, ContentValues? values, string? selection, string[]? selectionArgs) => 0;
-}
-
-internal sealed class AndroidShizukuClient(
-    Context context,
-    Func<string, bool> checkLocalCapabilityGranted) : IAgentShizukuPort
-{
-    private const int TxGetVersion = 3;
-    private const int TxGetUid = 4;
-    private const int TxNewProcess = 8;
-    private const int TxRequestPermission = 15;
-    private const int TxCheckSelfPermission = 16;
-
-    private const int ProcWaitFor = 4;
-    private const int ProcDestroy = 6;
-
-    private readonly Context _context = context.ApplicationContext ?? context;
 
     public Task<ShizukuSnapshot> GetStatusAsync(CancellationToken ct = default) =>
-        Task.Run(ReadSnapshotSync, ct);
+        RunBoundedAsync(_readers, ShizukuPolicy.SnapshotTimeoutMs, _ => ReadSnapshotSync(), ct);
 
     public ShizukuSnapshot ReadSnapshotSync()
     {
-        var managerInstalled = IsManagerInstalled();
-        var binder = AndroidShizukuProvider.CurrentBinder ?? TryPullBinderFromManager();
-        var alive = binder is not null && binder.PingBinder();
-        int? version = null;
-        int? uid = null;
-        bool? granted = null;
-        string? error = null;
-
-        if (alive && binder is not null)
+        var installed = IsManagerInstalled();
+        var permissions = ShizukuPolicy.Capabilities.ToDictionary(
+            cap => cap, ReadLocalPermission, StringComparer.Ordinal);
+        try
         {
-            try
-            {
-                version = TransactInt(binder, TxGetVersion);
-                uid = TransactInt(binder, TxGetUid);
-                var perm = TransactInt(binder, TxCheckSelfPermission);
-                granted = perm == (int)Permission.Granted;
-            }
-            catch (Exception ex)
-            {
-                error = ex.Message;
-            }
+            using var snapshot = Bridge.ReadBackend() ?? throw new ShizukuPolicyException("unavailable");
+            var alive = snapshot.GetBoolean("alive");
+            int? version = snapshot.ContainsKey("version") ? snapshot.GetInt("version") : null;
+            int? uid = snapshot.ContainsKey("uid") ? snapshot.GetInt("uid") : null;
+            bool? granted = snapshot.ContainsKey("granted") ? snapshot.GetBoolean("granted") : null;
+            var state = ShizukuPolicy.ClassifyState(alive, installed, version, uid, granted);
+            return new ShizukuSnapshot(state, installed, alive, version, uid, granted, permissions,
+                snapshot.GetBoolean("error") ? "unavailable" : null);
         }
-
-        var sdk = (int)Build.VERSION.SdkInt;
-        var perms = new Dictionary<string, ShizukuPermission>(StringComparer.Ordinal);
-        foreach (var cap in ShizukuPolicy.Capabilities)
+        catch (Exception)
         {
-            var supported = ShizukuPolicy.IsSupported(cap, sdk);
-            perms[cap] = new ShizukuPermission(supported, supported ? checkLocalCapabilityGranted(cap) : null);
+            return new ShizukuSnapshot("error", installed, false, null, null, null, permissions, "unavailable");
         }
-
-        var state = ShizukuPolicy.ClassifyState(alive, managerInstalled, version, uid, granted);
-        return new ShizukuSnapshot(state, managerInstalled, alive, version, uid, granted, perms, error);
     }
 
+    public async Task<ShizukuSnapshot> RequestPermissionAsync(Activity activity, CancellationToken ct = default)
+    {
+        var before = await GetStatusAsync(ct).ConfigureAwait(false);
+        if (before.State != "permissionRequired") return before;
+        // The listener only signals completion. Re-read the actual permission after a reply.
+        await RunBoundedAsync(_mutation, ShizukuPolicy.RequestTimeoutMs,
+            signal => Bridge.RequestAuthorization(activity, 0, signal), ct).ConfigureAwait(false);
+        return await GetStatusAsync(ct).ConfigureAwait(false);
+    }
+
+    // A dispatch result requires IPC. UI callers must use the asynchronous entry point.
     public bool RequestPermission(int requestCode = 4201)
     {
-        var binder = AndroidShizukuProvider.CurrentBinder ?? TryPullBinderFromManager();
-        if (binder is null || !binder.PingBinder())
-            return false;
-        using var data = Parcel.Obtain()!;
-        using var reply = Parcel.Obtain()!;
+        if (Looper.MyLooper() == Looper.MainLooper || requestCode is <= 0 or > 0xffff) return false;
+        var activity = Bridge.ForegroundActivity();
+        if (activity is null) return false;
         try
         {
-            data.WriteInterfaceToken(ShizukuPolicy.ServiceInterfaceDescriptor);
-            data.WriteInt(requestCode);
-            if (!binder.Transact(TxRequestPermission, data, reply, 0))
-                return false;
-            reply.ReadException();
-            return true;
+            return RunBoundedAsync(_mutation, ShizukuPolicy.RequestTimeoutMs,
+                signal => Bridge.RequestAuthorization(activity, requestCode, signal), CancellationToken.None)
+                .GetAwaiter().GetResult();
         }
-        catch
-        {
-            return false;
-        }
+        catch (Exception) { return false; }
     }
 
+    // Java displays a capability-specific confirmation for both entry points. A synchronous
+    // call on the main thread cannot wait for that confirmation, so fail closed there.
     public string GrantSelfCapability(string capability)
     {
-        var sdk = (int)Build.VERSION.SdkInt;
-        if (!ShizukuPolicy.IsAllowedCapability(capability))
-            return "invalid_argument";
-        if (!ShizukuPolicy.IsSupported(capability, sdk))
-            return "unsupported";
-
-        var snapshot = ReadSnapshotSync();
-        if (snapshot.State != "ready" || snapshot.BackendUid is null)
-            return snapshot.State;
-
-        var pkg = _context.PackageName ?? "";
-        var identity = ShizukuIdentity.FromTrustedContext(pkg, pkg, _context.ApplicationInfo?.PackageName ?? "", Process.MyUid());
-        if (!ShizukuPolicy.IsSelfCaller(identity, Process.MyUid(), snapshot.BackendUid.Value))
-            return "rejected";
-
-        var cmd = ShizukuPolicy.BuildGrantCommand(capability, sdk, identity);
-        if (cmd is null)
-            return "unsupported";
-
-        var binder = AndroidShizukuProvider.CurrentBinder;
-        if (binder is null || !binder.PingBinder())
-            return "notRunning";
-
-        var status = RunPrivilegedCommand(binder, cmd);
-        var grantedNow = checkLocalCapabilityGranted(capability);
-        return ShizukuPolicy.ClassifyOutcome(new ShizukuPermission(true, grantedNow), status);
+        if (!ShizukuPolicy.IsAllowedCapability(capability)) return "invalid_argument";
+        var activity = Bridge.ForegroundActivity();
+        if (activity is null || Looper.MyLooper() == Looper.MainLooper) return "unavailable";
+        try { return GrantSelfCapabilityAsync(activity, capability).GetAwaiter().GetResult(); }
+        catch (ShizukuPolicyException error) { return error.Code; }
+        catch (Exception) { return "failed"; }
     }
 
-    private static int RunPrivilegedCommand(IBinder serviceBinder, IReadOnlyList<string> cmd)
+    public async Task<string> GrantSelfCapabilityAsync(Activity activity, string capability, CancellationToken ct = default)
     {
-        IBinder? procBinder = null;
-        using (var data = Parcel.Obtain()!)
-        using (var reply = Parcel.Obtain()!)
-        {
-            try
-            {
-                data.WriteInterfaceToken(ShizukuPolicy.ServiceInterfaceDescriptor);
-                data.WriteStringArray(cmd.ToArray());
-                data.WriteStringArray(null);
-                data.WriteString(null);
-                if (!serviceBinder.Transact(TxNewProcess, data, reply, 0))
-                    return GrantStatus.Failed;
-                reply.ReadException();
-                procBinder = reply.ReadStrongBinder();
-            }
-            catch
-            {
-                return GrantStatus.Failed;
-            }
-        }
+        if (!ShizukuPolicy.IsAllowedCapability(capability)) return "invalid_argument";
+        if (!ShizukuPolicy.IsSupported(capability, (int)Build.VERSION.SdkInt)) return "unsupported";
+        var before = await GetStatusAsync(ct).ConfigureAwait(false);
+        var permission = before.Permissions[capability];
+        if (permission.Granted == true) return "alreadyGranted";
+        if (permission.Granted is null) return "unavailable";
+        if (before.State != "ready") return before.State;
+        var status = await RunBoundedAsync(_mutation, ShizukuPolicy.GrantTimeoutMs,
+            signal => Bridge.GrantConfirmed(activity, capability, signal), ct).ConfigureAwait(false);
+        if (status == GrantStatus.Cancelled) return "cancelled";
+        if (status == GrantStatus.Rejected) return "rejected";
+        var after = await GetStatusAsync(ct).ConfigureAwait(false);
+        if (status == GrantStatus.Timeout && after.Permissions[capability].Granted != true) return "timeout";
+        return ShizukuPolicy.ClassifyOutcome(after.Permissions[capability], status);
+    }
 
-        if (procBinder is null)
-            return GrantStatus.Failed;
-
+    private ShizukuPermission ReadLocalPermission(string capability)
+    {
+        var supported = ShizukuPolicy.IsSupported(capability, (int)Build.VERSION.SdkInt);
         try
         {
-            using var waitData = Parcel.Obtain()!;
-            using var waitReply = Parcel.Obtain()!;
-            waitData.WriteInterfaceToken(ShizukuPolicy.RemoteProcessInterfaceDescriptor);
-            if (!procBinder.Transact(ProcWaitFor, waitData, waitReply, 0))
-                return GrantStatus.Failed;
-            waitReply.ReadException();
-            var exitCode = waitReply.ReadInt();
-            return exitCode == 0 ? GrantStatus.Ok : GrantStatus.Failed;
+            bool? granted = _checkLocalCapabilityGranted(capability);
+            if (granted == true && capability == "notifications")
+                granted = (_context.GetSystemService(Context.NotificationService) as NotificationManager)?.AreNotificationsEnabled();
+            return new ShizukuPermission(supported, granted);
         }
-        catch
-        {
-            try
-            {
-                using var killData = Parcel.Obtain()!;
-                using var killReply = Parcel.Obtain()!;
-                killData.WriteInterfaceToken(ShizukuPolicy.RemoteProcessInterfaceDescriptor);
-                procBinder.Transact(ProcDestroy, killData, killReply, 0);
-            }
-            catch { }
-            return GrantStatus.Failed;
-        }
-    }
-
-    private static int TransactInt(IBinder binder, int code)
-    {
-        using var data = Parcel.Obtain()!;
-        using var reply = Parcel.Obtain()!;
-        data.WriteInterfaceToken(ShizukuPolicy.ServiceInterfaceDescriptor);
-        if (!binder.Transact(code, data, reply, 0))
-            throw new InvalidOperationException($"Shizuku binder transaction {code} failed.");
-        reply.ReadException();
-        return reply.ReadInt();
-    }
-
-    private IBinder? TryPullBinderFromManager()
-    {
-        try
-        {
-            var uri = Uri.Parse($"content://{ShizukuPolicy.ManagerPackageName}.shizuku")!;
-            var result = _context.ContentResolver?.Call(uri, AndroidShizukuProvider.MethodGetBinder, null, null);
-            var binder = result?.GetBinder(AndroidShizukuProvider.ExtraBinder);
-            if (binder is not null)
-                AndroidShizukuProvider.SetBinder(binder);
-            return binder;
-        }
-        catch
-        {
-            return null;
-        }
+        catch (Exception) { return new ShizukuPermission(supported, null); }
     }
 
     private bool IsManagerInstalled()
@@ -278,9 +128,37 @@ internal sealed class AndroidShizukuClient(
                 pm.GetPackageInfo(ShizukuPolicy.ManagerPackageName, 0);
             return true;
         }
-        catch
+        catch (Exception) { return false; }
+    }
+
+    // Retain a slot until the actual worker exits, including after an OEM Binder timeout.
+    private static async Task<T> RunBoundedAsync<T>(SemaphoreSlim slots, long timeoutMs,
+        Func<CancellationSignal, T> operation, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!slots.Wait(0)) throw new ShizukuPolicyException("busy");
+        var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromMilliseconds(timeoutMs));
+        var token = timeout.Token;
+        var work = Task.Run(() =>
         {
-            return false;
+            try
+            {
+                using var signal = new CancellationSignal();
+                using var registration = token.Register(signal.Cancel);
+                token.ThrowIfCancellationRequested();
+                return operation(signal);
+            }
+            finally
+            {
+                slots.Release();
+                timeout.Dispose();
+            }
+        });
+        try { return await work.WaitAsync(token).ConfigureAwait(false); }
+        catch (System.OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new ShizukuPolicyException("timeout");
         }
     }
 }

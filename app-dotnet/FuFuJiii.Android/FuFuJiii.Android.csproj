@@ -32,6 +32,7 @@
     <AndroidNativeLibrary Include="$(SharedSandboxDir)jniLibs/arm64-v8a/libtalloc.so" Abi="arm64-v8a" Link="libs/arm64-v8a/libtalloc.so" />
     <AndroidNativeLibrary Include="$(SharedSandboxDir)jniLibs/arm64-v8a/libandroid-shmem.so" Abi="arm64-v8a" Link="libs/arm64-v8a/libandroid-shmem.so" />
   </ItemGroup>
+  <Import Project="Shizuku/Shizuku.targets" />
   <ItemGroup Condition="'$(TailscaleNativeDir)' != ''">
     <AndroidNativeLibrary Include="$(TailscaleNativeDir)/libfufujiii_tailscale_exec.so" Abi="arm64-v8a" Link="libs/arm64-v8a/libfufujiii_tailscale_exec.so" />
     <AndroidAsset Include="$(TailscaleNativeDir)/LICENSE.tailscale" LogicalName="LICENSE.tailscale" />

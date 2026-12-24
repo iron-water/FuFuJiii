@@ -1,114 +1,14 @@
 using System.Text.Json;
-using System.Net;
-using System.Net.Http.Headers;
 using FuFuCode.Core.Backend;
 using FuFuJiii.Core.Storage;
 
 namespace FuFuJiii.Core.Agent;
-
-public enum ModelProtocolKind
-{
-    OpenAiCompatible,
-    OpenAiResponses,
-    AnthropicMessages,
-}
 
 public enum ProposalDecision
 {
     Rejected,
     Approved,
     Expired,
-}
-
-public static class FuFuJiiiModelClientFactory
-{
-    public static (IPureModelClient Client, HttpClient Http) Create(
-        ModelProtocolKind protocol,
-        string endpointUrl,
-        string? apiKey,
-        string modelId,
-        TimeSpan? timeout = null,
-        IWebProxy? proxy = null)
-    {
-        var baseUrl = FuFuJiiiModelEndpoint.NormalizeBaseUrl(endpointUrl);
-        var http = CreateHttpClient(baseUrl, proxy, timeout ?? TimeSpan.FromSeconds(90));
-        IPureModelClient client = protocol switch
-        {
-            ModelProtocolKind.OpenAiResponses => new OpenAiResponsesModelClient(baseUrl, apiKey, modelId, http),
-            ModelProtocolKind.AnthropicMessages => new AnthropicMessagesModelClient(baseUrl, apiKey, modelId, http),
-            _ => new OpenAiCompatibleModelClient(baseUrl, apiKey, modelId, http),
-        };
-        return (client, http);
-    }
-
-    public static async Task<IReadOnlyList<MinisModelEntry>> FetchModelsAsync(
-        ModelProtocolKind protocol,
-        string endpointUrl,
-        string? apiKey,
-        IWebProxy? proxy = null,
-        CancellationToken cancellationToken = default)
-    {
-        var baseUrl = FuFuJiiiModelEndpoint.CatalogBaseUrl(FuFuJiiiModelEndpoint.NormalizeBaseUrl(endpointUrl), protocol);
-        using var http = CreateHttpClient(baseUrl, proxy, TimeSpan.FromSeconds(30));
-        http.MaxResponseContentBufferSize = 2 * 1024 * 1024;
-        using var request = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/models");
-        if (protocol == ModelProtocolKind.AnthropicMessages)
-        {
-            request.Headers.Add("anthropic-version", AnthropicMessagesModelClient.ApiVersion);
-            if (!string.IsNullOrEmpty(apiKey))
-                request.Headers.Add("x-api-key", apiKey);
-        }
-        else if (!string.IsNullOrEmpty(apiKey))
-        {
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-        }
-
-        using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode)
-        {
-            var message = response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
-                ? $"HTTP {(int)response.StatusCode}，请检查网关 API 密钥。"
-                : $"HTTP {(int)response.StatusCode}。";
-            throw new HttpRequestException(message, null, response.StatusCode);
-        }
-
-        using var body = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        using var document = await JsonDocument.ParseAsync(body, cancellationToken: cancellationToken).ConfigureAwait(false);
-        if (document.RootElement.ValueKind != JsonValueKind.Object
-            || !document.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
-            throw new FormatException("模型目录响应缺少 data 数组。");
-
-        var result = new List<MinisModelEntry>();
-        var ids = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var item in data.EnumerateArray())
-        {
-            if (item.ValueKind != JsonValueKind.Object
-                || !item.TryGetProperty("id", out var idElement)
-                || idElement.ValueKind != JsonValueKind.String)
-                continue;
-            var id = idElement.GetString()?.Trim();
-            if (string.IsNullOrWhiteSpace(id) || !ids.Add(id))
-                continue;
-            var displayName = item.TryGetProperty("name", out var nameElement)
-                && nameElement.ValueKind == JsonValueKind.String
-                ? nameElement.GetString()?.Trim()
-                : null;
-            if (displayName is null && item.TryGetProperty("display_name", out var displayElement)
-                && displayElement.ValueKind == JsonValueKind.String)
-                displayName = displayElement.GetString()?.Trim();
-            result.Add(new MinisModelEntry(id, string.IsNullOrWhiteSpace(displayName) ? id : displayName, false));
-        }
-        return result;
-    }
-
-    private static HttpClient CreateHttpClient(string baseUrl, IWebProxy? proxy, TimeSpan timeout) =>
-        new(new SocketsHttpHandler
-        {
-            AllowAutoRedirect = false,
-            ConnectTimeout = TimeSpan.FromSeconds(15),
-            UseProxy = proxy is not null || baseUrl.StartsWith("https://", StringComparison.Ordinal),
-            Proxy = proxy,
-        }) { Timeout = timeout };
 }
 
 /// <summary>
@@ -165,10 +65,7 @@ public sealed class FuFuJiiiPureToolDispatcher(
     }
 }
 
-/// <summary>
-/// Complete multi-turn FuFuJiii Agent conversation powered by FUMO's PureCSharpAgentEngine,
-/// backed by all 20 FuFuJiii local tools and persisted atomically via FileAgentSessionStore.
-/// </summary>
+/// <summary>One FUMO engine and its append-only event log, shared across turns and model changes.</summary>
 public sealed class FuFuJiiiAgentSession
 {
     public const string SystemPrompt =
@@ -179,14 +76,19 @@ public sealed class FuFuJiiiAgentSession
 
     private readonly PureCSharpAgentEngine _engine;
     private readonly AgentToolRunner _runner;
-    private readonly string _modelId;
-    private readonly List<PersistedChatMessage> _persisted = [];
+    // Keep request construction and model replacement in the same critical section as the turn.
+    private readonly SemaphoreSlim _turnGate = new(1, 1);
+    private string _modelId;
+    private bool _hasMessages;
 
     public string SessionId { get; }
-    public string Title { get; private set; }
-    public long CreatedAtMs { get; }
-    public long UpdatedAtMs { get; private set; }
-    public IReadOnlyList<PersistedChatMessage> PersistedMessages => _persisted;
+    public string? RecoveryNotice => _engine.Events.RecoveryNotice;
+    public event Action<AgentToolResult>? OnToolResult;
+
+    // A generation may replace the model's context after compaction. The UI still shows the original messages.
+    public IReadOnlyList<PureAgentMessage> Messages => ContextRenderer.Transcript(_engine.Events.Read());
+    public string Title => FileAgentSessionStore.TitleFrom(_engine.Events.Read().FirstOrDefault(e =>
+        e.Kind == "message" && e.Message is { Role: PureAgentRole.User, Origin: null })?.Message?.Content);
 
     public FuFuJiiiAgentSession(
         IPureModelClient model,
@@ -194,53 +96,50 @@ public sealed class FuFuJiiiAgentSession
         AgentToolRunner runner,
         Func<AgentActionProposal, CancellationToken, Task<ProposalDecision>> confirmProposal,
         Action<AgentToolResult>? onToolResult = null,
-        AgentSessionRecord? restored = null,
+        string? sessionId = null,
         int maxIterations = 6,
-        string? eventLogPath = null)
+        string? eventLogPath = null,
+        Func<string?, CancellationToken, Task<long?>>? contextLengthResolver = null)
     {
+        ArgumentNullException.ThrowIfNull(model);
+        ArgumentException.ThrowIfNullOrWhiteSpace(modelId);
+        SessionId = FileAgentSessionStore.ValidateSessionId(
+            sessionId ?? Path.GetFileNameWithoutExtension(eventLogPath) ?? Guid.NewGuid().ToString("N"));
         _runner = runner;
         _modelId = modelId;
-        var dispatcher = new FuFuJiiiPureToolDispatcher(runner, confirmProposal, result =>
+        OnToolResult = onToolResult;
+        var dispatcher = new FuFuJiiiPureToolDispatcher(runner, confirmProposal, result => OnToolResult?.Invoke(result));
+        _engine = new PureCSharpAgentEngine(dispatcher, model, maxIterations: maxIterations)
         {
-            _persisted.Add(new PersistedChatMessage("tool", result.Summary, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), result.ToolName, result.Ok));
-            onToolResult?.Invoke(result);
-        });
-        _engine = new PureCSharpAgentEngine(dispatcher, model, maxIterations: maxIterations);
+            ContextLengthResolver = contextLengthResolver,
+        };
 
-        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        SessionId = restored?.SessionId ?? Guid.NewGuid().ToString();
-        Title = restored?.Title ?? "新对话";
-        CreatedAtMs = restored?.CreatedAtMs ?? now;
-        UpdatedAtMs = restored?.UpdatedAtMs ?? now;
-
-        if (restored is not null)
-            _persisted.AddRange(restored.Messages.TakeLast(FileAgentSessionStore.MaxMessagesPerSession));
-
-        // A bound journal owns model history, including tool pairs and generation frames.
         if (eventLogPath is not null)
         {
-            _engine.Events.Bind(eventLogPath);
+            if (Path.GetFileName(eventLogPath) != SessionId + ".jsonl")
+                throw new ArgumentException("日志文件名与会话 ID 不匹配。", nameof(eventLogPath));
+            _engine.Events.Bind(FileAgentSessionStore.CheckLogPath(Path.GetFullPath(eventLogPath)));
             _engine.RefreshView();
+            FileAgentSessionStore.CheckAttachments(Messages);
         }
     }
 
-    private IReadOnlyList<PureAgentMessage> TurnInput(string text)
-    {
-        var user = new PureAgentMessage(PureAgentRole.User, text);
-        if (_engine.Events.Count != 0)
-            return [user];
+    public Task UpdateModelClientAsync(IPureModelClient model, string modelId, CancellationToken ct = default) =>
+        UpdateModelClientAsync(model, modelId, contextLengthResolver: null, ct);
 
-        // Seed a fresh engine once. Preview tool summaries have no matching call IDs.
-        List<PureAgentMessage> messages = [new(PureAgentRole.System, SystemPrompt)];
-        foreach (var message in _persisted)
+    public async Task UpdateModelClientAsync(IPureModelClient model, string modelId,
+        Func<string?, CancellationToken, Task<long?>>? contextLengthResolver, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+        ArgumentException.ThrowIfNullOrWhiteSpace(modelId);
+        await _turnGate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            if (message.Role == "user")
-                messages.Add(new(PureAgentRole.User, message.Content));
-            else if (message.Role == "assistant")
-                messages.Add(new(PureAgentRole.Assistant, message.Content));
+            await _engine.UpdateModelClientAsync(model, ct).ConfigureAwait(false);
+            _modelId = modelId;
+            _engine.ContextLengthResolver = contextLengthResolver;
         }
-        messages.Add(user);
-        return messages;
+        finally { _turnGate.Release(); }
     }
 
     public async Task<PureAgentTurnResult> SendAsync(
@@ -253,33 +152,23 @@ public sealed class FuFuJiiiAgentSession
             throw new AgentProtocolException("invalid_input", "输入为空或超出 8000 字符限制。");
 
         ArgumentNullException.ThrowIfNull(callbacks);
-        cancellationToken.ThrowIfCancellationRequested();
-        _runner.ProgressGuard.Reset();
-        var request = new PureModelRequest(
-            TurnInput(clean),
-            _runner.Registry.ToolNames,
-            _modelId,
-            _runner.Registry.PureDefinitions);
-
-        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        if (_persisted.Count == 0)
-            Title = clean.Length <= 28 ? clean : clean[..28] + "…";
-        UpdatedAtMs = now;
-        _persisted.Add(new PersistedChatMessage("user", clean, now));
-
-        var result = await _engine.RunObservedTurnAsync(request, callbacks, cancellationToken).ConfigureAwait(false);
-        var replyText = result.Response.Text?.Trim() ?? string.Empty;
-        if (replyText.Length > 0)
+        await _turnGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            var replyNow = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            UpdatedAtMs = replyNow;
-            _persisted.Add(new PersistedChatMessage("assistant", replyText, replyNow));
+            _runner.ProgressGuard.Reset();
+            // A crash can leave only a frame or turn-started marker before the first system message.
+            var user = new PureAgentMessage(PureAgentRole.User, clean);
+            // Once seeded, avoid copying the full context via GetState on every send.
+            if (!_hasMessages) _hasMessages = _engine.GetState().MessageCount > 0;
+            IReadOnlyList<PureAgentMessage> input = _hasMessages
+                ? [user]
+                : [new(PureAgentRole.System, SystemPrompt), user];
+            var request = new PureModelRequest(input, _runner.Registry.ToolNames, _modelId, _runner.Registry.PureDefinitions);
+            // The kernel closes an interrupted tool batch from journal receipts before appending this input.
+            return await _engine.RunObservedTurnAsync(request, callbacks, cancellationToken).ConfigureAwait(false);
         }
-        return result;
+        finally { _turnGate.Release(); }
     }
-
-    public AgentSessionRecord ToRecord() =>
-        new(SessionId, Title, CreatedAtMs, UpdatedAtMs, _persisted.ToList());
 }
 
 /// <summary>
@@ -389,7 +278,7 @@ public sealed class FuFuJiiiOfflineDemoModel : IPureModelClient, IStreamingModel
     {
         var toolMessages = messages.Reverse().TakeWhile(static m => m.Role == PureAgentRole.Tool).Reverse().ToList();
         if (toolMessages.Count == 0)
-            return "当前为离线验证模式（已接入全部 20 个 C# 本机工具）。你可以直接点上方示例测试监督规则、Linux/Python 沙盒或设备状态，或在设置页连接 OpenAI / Anthropic / Responses 模型。";
+            return "当前为离线验证模式（已接入全部 20 个 C# 本机工具）。你可以直接点上方示例测试监督规则、Linux/Python 沙盒或设备状态，或在设置页连接 OpenAI、Anthropic 或 Gemini 模型。";
 
         var lines = new List<string> { "已完成本机工具回执汇总：" };
         foreach (var msg in toolMessages)

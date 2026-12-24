@@ -21,7 +21,7 @@ public static class GrantStatus
 public sealed record ShizukuIdentity
 {
     private static readonly Regex PackageRegex = new(
-        "^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$",
+        @"\A[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+\z",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     public string PackageName { get; }
@@ -90,9 +90,6 @@ public sealed record ShizukuSnapshot(
 public static class ShizukuPolicy
 {
     public const string ManagerPackageName = "moe.shizuku.privileged.api";
-    public const string ServiceInterfaceDescriptor = "moe.shizuku.server.IShizukuService";
-    public const string ApplicationInterfaceDescriptor = "moe.shizuku.server.IShizukuApplication";
-    public const string RemoteProcessInterfaceDescriptor = "moe.shizuku.server.IRemoteProcess";
     public const int MinBackendVersion = 13;
     public const long SnapshotTimeoutMs = 10_000;
     public const long RequestTimeoutMs = 45_000;
@@ -130,7 +127,7 @@ public static class ShizukuPolicy
         if (!IsSupported(capability, sdkInt))
             return null;
 
-        var user = identity.UserId.ToString();
+        var user = identity.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture);
         if (capability == "notifications")
         {
             return
@@ -144,7 +141,8 @@ public static class ShizukuPolicy
         {
             "usageAccess" => "GET_USAGE_STATS",
             "overlay" => "SYSTEM_ALERT_WINDOW",
-            _ => "SCHEDULE_EXACT_ALARM",
+            "exactAlarms" => "SCHEDULE_EXACT_ALARM",
+            _ => throw new ShizukuPolicyException("invalid_argument"),
         };
         return ["/system/bin/appops", "set", "--user", user, identity.PackageName, op, "allow"];
     }

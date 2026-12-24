@@ -154,15 +154,22 @@ public sealed record ExecutionRequest(
     public const long MinTimeoutMs = 1_000;
     public const long MaxTimeoutMs = 300_000;
 
-    public string Identity() => FuFuJiiiJson.Canonical(new { argv = Argv, cwd = Cwd, timeoutMs = TimeoutMs });
+    public string ProjectId { get; private init; } = Key.SessionId;
+
+    public string Identity() => ProjectId == Key.SessionId
+        ? FuFuJiiiJson.Canonical(new { argv = Argv, cwd = Cwd, timeoutMs = TimeoutMs })
+        : FuFuJiiiJson.Canonical(new { argv = Argv, cwd = Cwd, timeoutMs = TimeoutMs, projectId = ProjectId });
 
     public static ExecutionRequest Validate(
         string sessionId,
         string executionId,
         IReadOnlyList<string> argv,
         string? cwd,
-        long timeoutMs)
+        long timeoutMs,
+        string? projectId = null)
     {
+        if (projectId is not null && !FuFuJiiiText.IsCanonicalUuid(projectId))
+            throw new SandboxException("invalid_workspace");
         if (!FuFuJiiiText.IsCanonicalUuid(sessionId) || !FuFuJiiiText.IsCanonicalUuid(executionId))
             throw new SandboxException("invalid_execution_id");
         if (argv.Count is 0 or > MaxArgvItems)
@@ -184,7 +191,10 @@ public sealed record ExecutionRequest(
         if (timeoutMs is < MinTimeoutMs or > MaxTimeoutMs)
             throw new SandboxException("invalid_timeout");
 
-        return new ExecutionRequest(new ExecutionKey(sessionId, executionId), argv.ToList(), cleanCwd, timeoutMs);
+        return new ExecutionRequest(new ExecutionKey(sessionId, executionId), argv.ToList(), cleanCwd, timeoutMs)
+        {
+            ProjectId = projectId ?? sessionId,
+        };
     }
 
     public static string NormalizeCwd(string raw)
