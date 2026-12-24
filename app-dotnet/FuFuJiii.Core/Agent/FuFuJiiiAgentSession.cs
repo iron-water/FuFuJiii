@@ -172,7 +172,7 @@ public sealed class FuFuJiiiPureToolDispatcher(
 public sealed class FuFuJiiiAgentSession
 {
     public const string SystemPrompt =
-        "你是 FuFuJiii 的本机单 Agent（纯 C#/.NET 10 原生内核）。" +
+        "你是 FuFuJiii 的本机单 Agent（纯 C#/.NET 11 原生内核）。" +
         "工具回执中的 facts 是唯一可信的本机事实，回答必须准确引用其中的数字、ID 与状态；" +
         "未知、不可用、过期和失败必须明确说明。未经机主确认不得执行写操作；" +
         "绝不能把通知正文或未列入 facts 的本地数据说成事实。用用户使用的语言简洁答复。";
@@ -180,7 +180,6 @@ public sealed class FuFuJiiiAgentSession
     private readonly PureCSharpAgentEngine _engine;
     private readonly AgentToolRunner _runner;
     private readonly string _modelId;
-    private readonly List<PureAgentMessage> _history = [];
     private readonly List<PersistedChatMessage> _persisted = [];
 
     public string SessionId { get; }
@@ -196,7 +195,8 @@ public sealed class FuFuJiiiAgentSession
         Func<AgentActionProposal, CancellationToken, Task<ProposalDecision>> confirmProposal,
         Action<AgentToolResult>? onToolResult = null,
         AgentSessionRecord? restored = null,
-        int maxIterations = 6)
+        int maxIterations = 6,
+        string? eventLogPath = null)
     {
         _runner = runner;
         _modelId = modelId;
@@ -213,18 +213,34 @@ public sealed class FuFuJiiiAgentSession
         CreatedAtMs = restored?.CreatedAtMs ?? now;
         UpdatedAtMs = restored?.UpdatedAtMs ?? now;
 
-        _history.Add(new PureAgentMessage(PureAgentRole.System, SystemPrompt));
         if (restored is not null)
+            _persisted.AddRange(restored.Messages.TakeLast(FileAgentSessionStore.MaxMessagesPerSession));
+
+        // A bound journal owns model history, including tool pairs and generation frames.
+        if (eventLogPath is not null)
         {
-            foreach (var msg in restored.Messages.TakeLast(FileAgentSessionStore.MaxMessagesPerSession))
-            {
-                _persisted.Add(msg);
-                if (msg.Role == "user")
-                    _history.Add(new PureAgentMessage(PureAgentRole.User, msg.Content));
-                else if (msg.Role == "assistant")
-                    _history.Add(new PureAgentMessage(PureAgentRole.Assistant, msg.Content));
-            }
+            _engine.Events.Bind(eventLogPath);
+            _engine.RefreshView();
         }
+    }
+
+    private IReadOnlyList<PureAgentMessage> TurnInput(string text)
+    {
+        var user = new PureAgentMessage(PureAgentRole.User, text);
+        if (_engine.Events.Count != 0)
+            return [user];
+
+        // Seed a fresh engine once. Preview tool summaries have no matching call IDs.
+        List<PureAgentMessage> messages = [new(PureAgentRole.System, SystemPrompt)];
+        foreach (var message in _persisted)
+        {
+            if (message.Role == "user")
+                messages.Add(new(PureAgentRole.User, message.Content));
+            else if (message.Role == "assistant")
+                messages.Add(new(PureAgentRole.Assistant, message.Content));
+        }
+        messages.Add(user);
+        return messages;
     }
 
     public async Task<PureAgentTurnResult> SendAsync(
@@ -236,19 +252,20 @@ public sealed class FuFuJiiiAgentSession
         if (clean.Length is 0 or > 8000)
             throw new AgentProtocolException("invalid_input", "输入为空或超出 8000 字符限制。");
 
+        ArgumentNullException.ThrowIfNull(callbacks);
+        cancellationToken.ThrowIfCancellationRequested();
         _runner.ProgressGuard.Reset();
+        var request = new PureModelRequest(
+            TurnInput(clean),
+            _runner.Registry.ToolNames,
+            _modelId,
+            _runner.Registry.PureDefinitions);
+
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         if (_persisted.Count == 0)
             Title = clean.Length <= 28 ? clean : clean[..28] + "…";
         UpdatedAtMs = now;
         _persisted.Add(new PersistedChatMessage("user", clean, now));
-        _history.Add(new PureAgentMessage(PureAgentRole.User, clean));
-
-        var request = new PureModelRequest(
-            _history.ToList(),
-            _runner.Registry.ToolNames,
-            _modelId,
-            _runner.Registry.PureDefinitions);
 
         var result = await _engine.RunObservedTurnAsync(request, callbacks, cancellationToken).ConfigureAwait(false);
         var replyText = result.Response.Text?.Trim() ?? string.Empty;
@@ -257,7 +274,6 @@ public sealed class FuFuJiiiAgentSession
             var replyNow = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             UpdatedAtMs = replyNow;
             _persisted.Add(new PersistedChatMessage("assistant", replyText, replyNow));
-            _history.Add(new PureAgentMessage(PureAgentRole.Assistant, replyText));
         }
         return result;
     }

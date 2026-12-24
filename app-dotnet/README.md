@@ -1,21 +1,29 @@
 # FuFuJiii .NET for Android
 
-> **2026-12-24 方向说明**：主线已确认为 `app-dotnet/` 并升级 `.NET 11`，在自有 OpenMinis 式 PRoot 沙箱内建设接近 `FuFuCode` 的能力，并与 `FumoHost` 平级双向可控。当前 `.csproj` 仍为 `net10.0`（本机仅装 `.NET 11.0.101` 与 Android Studio JBR `21.0.10`）。以下保留原 0.3 预览说明。
+`app-dotnet/` 使用 .NET 11，在本机运行 FUMO 会话和 PRoot 沙箱工具。跨设备 `FumoHost` 远控仍在规划中。
 
 Android 迁移预览。入口是单 Agent 问答页，使用原版 FUMO 处理消息流和工具续轮。安装包 `io.fufujiii.dotnet.preview` 拥有独立数据目录。
 
 ## 构建
 
-使用 .NET 10 SDK、`android` workload、Android SDK 与 JDK。FUMO 从独立源码目录引用，当前验证基线为 FuFuCode `4046c119acf4992cacd30449a15303a0d700eb7b`。在 FuFuJiii 仓库根目录运行：
+Windows 构建需要 .NET 11 SDK、`android` workload、Android SDK 平台 37.2、NDK `27.0.12077973` 和 JDK 21。Core 只引用 `FuFuCode.Fumo.Kernel` 和 `FuFuCode.Fumo.Protocols`。默认查找和 FuFuJiii 同级的 FuFuCode 仓库。若放在其他位置，可为以下两条 .NET 命令添加 `-p:FumoSourceDir=<FuFuCode 的 src 绝对路径>`。
+
+在 FuFuJiii 仓库根目录执行以下命令。
 
 ```powershell
+dotnet test app-dotnet/FuFuJiii.Core.Tests/FuFuJiii.Core.Tests.csproj
 dotnet build app-dotnet/FuFuJiii.Android/FuFuJiii.Android.csproj `
-  "-p:FumoProject=../FuFuCode/src/FuFuCode.Fumo/FuFuCode.Fumo.csproj" `
   "-p:AndroidSdkDirectory=$env:LOCALAPPDATA/Android/Sdk" `
   "-p:JavaSdkDirectory=C:/Program Files/Android/Android Studio/jbr"
 ```
 
-项目默认查找和 FuFuJiii 同级的 `FuFuCode`。APK 位于 `app-dotnet/FuFuJiii.Android/bin/Debug/net10.0-android/`。
+默认 NDK 位于 `$env:LOCALAPPDATA/Android/Sdk/ndk/27.0.12077973`，可用 `-p:AndroidNdkDir=<NDK 目录>` 覆盖。构建从仓根 `shared/sandbox/` 读取 `exec.c`、`assets/sandbox/` 与 `jniLibs/arm64-v8a/`，无需 `app/`。运行资产只适用于 ARM64。调试包同时包含 ARM64 和 x86_64 的 .NET 运行时。
+
+可在本机校验签名包内的沙箱清单和启动器，无需安装。
+
+```powershell
+python scripts/sandbox/verify_apk.py app-dotnet/FuFuJiii.Android/bin/Debug/net11.0-android/io.fufujiii.dotnet.preview-Signed.apk
+```
 
 ## 体验
 

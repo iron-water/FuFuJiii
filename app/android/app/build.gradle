@@ -4,6 +4,8 @@ plugins {
     id "dev.flutter.flutter-gradle-plugin"
 }
 
+def sharedSandbox = rootProject.file('../../shared/sandbox')
+
 def localProperties = new Properties()
 def localPropertiesFile = rootProject.file('local.properties')
 if (localPropertiesFile.exists()) {
@@ -97,6 +99,8 @@ android {
         aidl true
         buildConfig true
     }
+    sourceSets.main.assets.srcDir new File(sharedSandbox, 'assets')
+    sourceSets.main.jniLibs.srcDir new File(sharedSandbox, 'jniLibs')
     sourceSets.main.jniLibs.srcDir layout.buildDirectory.dir('generated/sandboxJni')
     packagingOptions {
         jniLibs {
@@ -110,7 +114,7 @@ android {
 // The launcher is an executable packaged as a native library so Android can
 // execute it from nativeLibraryDir. It does not change the app's supported ABIs.
 def sandboxLauncher = tasks.register('buildSandboxLauncher', Exec) {
-    def source = file('src/main/cpp/sandbox/exec.c')
+    def source = new File(sharedSandbox, 'exec.c')
     def output = layout.buildDirectory.file('generated/sandboxJni/arm64-v8a/libfufujiii_sandbox_exec.so')
     inputs.file(source)
     inputs.property('ndkVersion', android.ndkVersion)

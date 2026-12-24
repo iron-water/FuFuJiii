@@ -4,6 +4,7 @@ plugins {
 }
 
 def product = file('../../../app/android/app')
+def sharedSandbox = file('../../../shared/sandbox')
 android {
     namespace 'com.fufujiii.sandbox.probe'
     compileSdk 36
@@ -24,8 +25,8 @@ android {
     sourceSets {
         main {
             java.srcDir layout.buildDirectory.dir('sandboxSources')
-            assets.srcDir new File(product, 'src/main/assets')
-            jniLibs.srcDirs = [new File(product, 'src/main/jniLibs'), layout.buildDirectory.dir('launcher')]
+            assets.srcDir new File(sharedSandbox, 'assets')
+            jniLibs.srcDirs = [new File(sharedSandbox, 'jniLibs'), layout.buildDirectory.dir('launcher')]
         }
     }
     packagingOptions.jniLibs {
@@ -45,7 +46,7 @@ tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
 }
 
 def launcher = tasks.register('buildLauncher', Exec) {
-    def source = new File(product, 'src/main/cpp/sandbox/exec.c')
+    def source = new File(sharedSandbox, 'exec.c')
     def output = layout.buildDirectory.file('launcher/arm64-v8a/libfufujiii_sandbox_exec.so')
     inputs.file(source)
     outputs.file(output)

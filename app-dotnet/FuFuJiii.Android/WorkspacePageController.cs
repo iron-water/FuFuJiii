@@ -69,7 +69,7 @@ internal sealed class WorkspacePageController
         body.SetPadding(0, _ui.Dp(4), 0, _ui.Dp(12));
 
         var title = _ui.Label("工作台", 22, _ui.Colors.Ink, TypefaceStyle.Bold);
-        var subtitle = _ui.Label("纯 C#/.NET 10 原生宿主 · 沙盒、监督、Momentum、通知回复与 Shizuku", 12.5f, _ui.Colors.Muted);
+        var subtitle = _ui.Label("纯 C#/.NET 11 原生宿主 · 沙盒、监督、Momentum、通知回复与 Shizuku", 12.5f, _ui.Colors.Muted);
         body.AddView(title, _ui.FillWidth(0, 2));
         body.AddView(subtitle, _ui.FillWidth(0, 12));
 

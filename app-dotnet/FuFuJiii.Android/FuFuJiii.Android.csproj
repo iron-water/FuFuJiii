@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0-android</TargetFramework>
+    <TargetFramework>net11.0-android</TargetFramework>
+    <TargetPlatformVersion>37.2</TargetPlatformVersion>
     <SupportedOSPlatformVersion>26</SupportedOSPlatformVersion>
     <RuntimeIdentifiers>android-arm64;android-x64</RuntimeIdentifiers>
     <OutputType>Exe</OutputType>
@@ -13,31 +14,28 @@
     <AndroidPackageFormats>apk</AndroidPackageFormats>
     <AndroidStoreUncompressedFileExtensions>.tgz</AndroidStoreUncompressedFileExtensions>
     <AndroidStripNativeLibraries>false</AndroidStripNativeLibraries>
-    <FumoProject Condition="'$(FumoProject)' == ''">$(MSBuildThisFileDirectory)../../../FuFuCode/src/FuFuCode.Fumo/FuFuCode.Fumo.csproj</FumoProject>
-    <LegacyAndroidMain>$(MSBuildThisFileDirectory)../../app/android/app/src/main/</LegacyAndroidMain>
+    <SharedSandboxDir>$(MSBuildThisFileDirectory)../../shared/sandbox/</SharedSandboxDir>
     <AndroidNdkDir Condition="'$(AndroidNdkDir)' == ''">$(LOCALAPPDATA)/Android/Sdk/ndk/27.0.12077973</AndroidNdkDir>
-    <SandboxLauncherSource>$(LegacyAndroidMain)cpp/sandbox/exec.c</SandboxLauncherSource>
+    <SandboxLauncherSource>$(SharedSandboxDir)exec.c</SandboxLauncherSource>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../FuFuJiii.Core/FuFuJiii.Core.csproj" />
-    <ProjectReference Include="$(FumoProject)" Condition="Exists('$(FumoProject)')" />
+    <!-- Exclude stale launchers picked up by the SDK's default **/*.so glob. -->
+    <AndroidNativeLibrary Remove="sandbox-native/**/*.so" />
     <AndroidAsset Include="$(MSBuildThisFileDirectory)FUMO-LICENSE.txt" />
-    <AndroidAsset Include="$(LegacyAndroidMain)assets/sandbox/runtime.json" Link="Assets/sandbox/runtime.json" LogicalName="sandbox/runtime.json" />
-    <AndroidAsset Include="$(LegacyAndroidMain)assets/sandbox/runtime-sources.json" Link="Assets/sandbox/runtime-sources.json" LogicalName="sandbox/runtime-sources.json" />
-    <AndroidAsset Include="$(LegacyAndroidMain)assets/sandbox/alpine-python-aarch64.tgz" Link="Assets/sandbox/alpine-python-aarch64.tgz" LogicalName="sandbox/alpine-python-aarch64.tgz" />
-    <AndroidNativeLibrary Include="$(LegacyAndroidMain)jniLibs/arm64-v8a/libproot.so" Abi="arm64-v8a" Link="libs/arm64-v8a/libproot.so" />
-    <AndroidNativeLibrary Include="$(LegacyAndroidMain)jniLibs/arm64-v8a/libproot-loader.so" Abi="arm64-v8a" Link="libs/arm64-v8a/libproot-loader.so" />
-    <AndroidNativeLibrary Include="$(LegacyAndroidMain)jniLibs/arm64-v8a/libproot-loader32.so" Abi="arm64-v8a" Link="libs/arm64-v8a/libproot-loader32.so" />
-    <AndroidNativeLibrary Include="$(LegacyAndroidMain)jniLibs/arm64-v8a/libtalloc.so" Abi="arm64-v8a" Link="libs/arm64-v8a/libtalloc.so" />
-    <AndroidNativeLibrary Include="$(LegacyAndroidMain)jniLibs/arm64-v8a/libandroid-shmem.so" Abi="arm64-v8a" Link="libs/arm64-v8a/libandroid-shmem.so" />
+    <AndroidAsset Include="$(SharedSandboxDir)assets/sandbox/runtime.json" Link="Assets/sandbox/runtime.json" LogicalName="sandbox/runtime.json" />
+    <AndroidAsset Include="$(SharedSandboxDir)assets/sandbox/runtime-sources.json" Link="Assets/sandbox/runtime-sources.json" LogicalName="sandbox/runtime-sources.json" />
+    <AndroidAsset Include="$(SharedSandboxDir)assets/sandbox/alpine-python-aarch64.tgz" Link="Assets/sandbox/alpine-python-aarch64.tgz" LogicalName="sandbox/alpine-python-aarch64.tgz" />
+    <AndroidNativeLibrary Include="$(SharedSandboxDir)jniLibs/arm64-v8a/libproot.so" Abi="arm64-v8a" Link="libs/arm64-v8a/libproot.so" />
+    <AndroidNativeLibrary Include="$(SharedSandboxDir)jniLibs/arm64-v8a/libproot-loader.so" Abi="arm64-v8a" Link="libs/arm64-v8a/libproot-loader.so" />
+    <AndroidNativeLibrary Include="$(SharedSandboxDir)jniLibs/arm64-v8a/libproot-loader32.so" Abi="arm64-v8a" Link="libs/arm64-v8a/libproot-loader32.so" />
+    <AndroidNativeLibrary Include="$(SharedSandboxDir)jniLibs/arm64-v8a/libtalloc.so" Abi="arm64-v8a" Link="libs/arm64-v8a/libtalloc.so" />
+    <AndroidNativeLibrary Include="$(SharedSandboxDir)jniLibs/arm64-v8a/libandroid-shmem.so" Abi="arm64-v8a" Link="libs/arm64-v8a/libandroid-shmem.so" />
   </ItemGroup>
   <ItemGroup Condition="'$(TailscaleNativeDir)' != ''">
     <AndroidNativeLibrary Include="$(TailscaleNativeDir)/libfufujiii_tailscale_exec.so" Abi="arm64-v8a" Link="libs/arm64-v8a/libfufujiii_tailscale_exec.so" />
     <AndroidAsset Include="$(TailscaleNativeDir)/LICENSE.tailscale" LogicalName="LICENSE.tailscale" />
   </ItemGroup>
-  <Target Name="CheckFumoProject" BeforeTargets="PrepareForBuild">
-    <Error Condition="!Exists('$(FumoProject)')" Text="Set FumoProject to the path of FuFuCode.Fumo.csproj." />
-  </Target>
   <Target Name="SetSandboxLauncherPaths">
     <PropertyGroup>
       <SandboxLauncherDir>$(IntermediateOutputPath)sandbox-native/arm64-v8a/</SandboxLauncherDir>
@@ -46,7 +44,7 @@
   </Target>
   <Target Name="BuildSandboxLauncher" BeforeTargets="_ResolveAssemblies;ResolveNativeLibraries;BeforeBuild"
           DependsOnTargets="SetSandboxLauncherPaths"
-          Inputs="$(SandboxLauncherSource)" Outputs="$(SandboxLauncherOutput)">
+          Inputs="$(SandboxLauncherSource);$(MSBuildProjectFullPath)" Outputs="$(SandboxLauncherOutput)">
     <PropertyGroup>
       <_NdkToolchain>$(AndroidNdkDir)/toolchains/llvm/prebuilt/windows-x86_64</_NdkToolchain>
       <_ClangExe>$(_NdkToolchain)/bin/clang.exe</_ClangExe>

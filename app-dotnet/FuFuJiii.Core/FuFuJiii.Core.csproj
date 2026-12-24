@@ -1,14 +1,17 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <FumoProject Condition="'$(FumoProject)' == ''">$(MSBuildThisFileDirectory)../../../FuFuCode/src/FuFuCode.Fumo/FuFuCode.Fumo.csproj</FumoProject>
+    <!-- Older build commands supplied the facade project path. Only use it to locate src. -->
+    <FumoSourceDir Condition="'$(FumoSourceDir)' == '' and '$(FumoProject)' != ''">$([System.IO.Path]::GetDirectoryName('$(FumoProject)'))/..</FumoSourceDir>
+    <FumoSourceDir Condition="'$(FumoSourceDir)' == ''">$(MSBuildThisFileDirectory)../../../FuFuCode/src</FumoSourceDir>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="$(FumoProject)" Condition="Exists('$(FumoProject)')" />
+    <ProjectReference Include="$(FumoSourceDir)/FuFuCode.Fumo.Kernel/FuFuCode.Fumo.Kernel.csproj" />
+    <ProjectReference Include="$(FumoSourceDir)/FuFuCode.Fumo.Protocols/FuFuCode.Fumo.Protocols.csproj" />
   </ItemGroup>
-  <Target Name="CheckFumoProject" BeforeTargets="PrepareForBuild">
-    <Error Condition="!Exists('$(FumoProject)')" Text="Set FumoProject to the path of FuFuCode.Fumo.csproj." />
+  <Target Name="CheckFumoProjects" BeforeTargets="PrepareForBuild">
+    <Error Condition="!Exists('%(ProjectReference.FullPath)')" Text="Missing %(ProjectReference.FullPath). Set FumoSourceDir to the FuFuCode src directory." />
   </Target>
 </Project>

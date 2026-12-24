@@ -76,8 +76,9 @@ def main():
     parser.add_argument('--project', type=Path, required=True)
     args = parser.parse_args()
     lock = json.loads((Path(__file__).parent / 'runtime-lock.json').read_text())
-    assets = args.project / 'app/android/app/src/main/assets/sandbox'
-    libs = args.project / 'app/android/app/src/main/jniLibs/arm64-v8a'
+    sandbox = args.project / 'shared/sandbox'
+    assets = sandbox / 'assets/sandbox'
+    libs = sandbox / 'jniLibs/arm64-v8a'
     assets.mkdir(parents=True, exist_ok=True)
     libs.mkdir(parents=True, exist_ok=True)
     records = []

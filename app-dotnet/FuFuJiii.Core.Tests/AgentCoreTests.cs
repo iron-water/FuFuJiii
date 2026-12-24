@@ -115,6 +115,110 @@ public sealed class AgentCoreTests
     }
 
     [Fact]
+    public async Task Session_SendsEachTurnOnce_EvenWhenUserRepeatsText()
+    {
+        var model = new RecordingModel();
+        var session = CreateSession(model);
+
+        await session.SendAsync("one", new NativeAgentCallbacks());
+        await session.SendAsync("two", new NativeAgentCallbacks());
+        await session.SendAsync("two", new NativeAgentCallbacks());
+
+        Assert.Equal([2, 4, 6], model.Requests.Select(messages => messages.Length));
+        var last = model.Requests[^1];
+        Assert.Equal([FuFuJiiiAgentSession.SystemPrompt, "one", "answer-1", "two", "answer-2", "two"],
+            last.Select(m => m.Content));
+        Assert.Equal(last.Length, last.Select(m => m.EntryId).Distinct().Count());
+        Assert.Equal(6, session.PersistedMessages.Count);
+    }
+
+    [Fact]
+    public async Task Session_SeedsPreviewTextOnce_AndKeepsUnpairedToolSummaryInUiOnly()
+    {
+        var record = new AgentSessionRecord("preview", "old title", 1, 3,
+            [new("user", "old question", 1), new("tool", "summary", 2, "device.status", true),
+             new("assistant", "old answer", 3)]);
+        var model = new RecordingModel();
+        var session = CreateSession(model, record);
+
+        await session.SendAsync("new question", new NativeAgentCallbacks());
+        await session.SendAsync("follow up", new NativeAgentCallbacks());
+
+        Assert.Equal([4, 6], model.Requests.Select(messages => messages.Length));
+        Assert.Equal([FuFuJiiiAgentSession.SystemPrompt, "old question", "old answer", "new question", "answer-1", "follow up"],
+            model.Requests[^1].Select(m => m.Content));
+        Assert.Equal("summary", Assert.Single(session.PersistedMessages, m => m.Role == "tool").Content);
+        Assert.Equal(record.Title, session.Title);
+    }
+
+    [Fact]
+    public async Task Session_ReopensJournalWithToolPair_WithoutReplayingPreviewOrCallingToolAgain()
+    {
+        var temp = Directory.CreateTempSubdirectory("fufujiii-turns-");
+        try
+        {
+            var path = Path.Combine(temp.FullName, "session.jsonl");
+            var firstModel = new RecordingModel(callDevice: true);
+            var first = CreateSession(firstModel, eventLogPath: path);
+            await first.SendAsync("check device", new NativeAgentCallbacks());
+            Assert.Equal([2, 4], firstModel.Requests.Select(messages => messages.Length));
+
+            var nextModel = new RecordingModel();
+            var resumed = CreateSession(nextModel, first.ToRecord(), path);
+            var result = await resumed.SendAsync("continue", new NativeAgentCallbacks());
+
+            Assert.Empty(result.ToolResults);
+            var messages = Assert.Single(nextModel.Requests);
+            Assert.Equal([PureAgentRole.System, PureAgentRole.User, PureAgentRole.Assistant, PureAgentRole.Tool,
+                PureAgentRole.Assistant, PureAgentRole.User], messages.Select(m => m.Role));
+            Assert.Equal(firstModel.Requests[^1].Select(m => m.EntryId), messages.Take(4).Select(m => m.EntryId));
+            Assert.Equal("call-device", Assert.Single(messages[2].ToolCalls!).Id);
+            Assert.Equal("call-device", messages[3].ToolCallId);
+            Assert.Equal(firstModel.Requests[^1][3].Content, messages[3].Content);
+            Assert.Equal("answer-2", messages[4].Content);
+            Assert.Equal("continue", messages[5].Content);
+        }
+        finally
+        {
+            temp.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Session_CancelledBeforeFirstSend_DoesNotSeedCancelledInput()
+    {
+        var model = new RecordingModel();
+        var session = CreateSession(model);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            session.SendAsync("cancelled", new NativeAgentCallbacks(), new CancellationToken(canceled: true)));
+        Assert.Empty(session.PersistedMessages);
+        await session.SendAsync("accepted", new NativeAgentCallbacks());
+        Assert.Equal([FuFuJiiiAgentSession.SystemPrompt, "accepted"], Assert.Single(model.Requests).Select(m => m.Content));
+    }
+
+    private static FuFuJiiiAgentSession CreateSession(IPureModelClient model, AgentSessionRecord? restored = null,
+        string? eventLogPath = null)
+    {
+        var ports = CreatePorts(new SupervisionStore(new InMemoryKeyValueStore()),
+            new NotificationReplyStore(new InMemoryKeyValueStore()), new MomentumStore(new InMemoryKeyValueStore()));
+        return new FuFuJiiiAgentSession(model, "recording", new AgentToolRunner(new AgentToolRegistry(), ports),
+            (_, _) => Task.FromResult(ProposalDecision.Rejected), restored: restored, eventLogPath: eventLogPath);
+    }
+
+    private sealed class RecordingModel(bool callDevice = false) : IPureModelClient
+    {
+        public List<PureAgentMessage[]> Requests { get; } = [];
+
+        public Task<PureModelResponse> GenerateAsync(PureModelRequest request, CancellationToken cancellationToken = default)
+        {
+            Requests.Add(request.Messages.ToArray());
+            if (callDevice && Requests.Count == 1)
+                return Task.FromResult(PureModelResponse.FromToolCalls([new("call-device", "device.status", "{}")]));
+            return Task.FromResult(PureModelResponse.FromText($"answer-{Requests.Count}"));
+        }
+    }
+
+    [Fact]
     public async Task FuFuJiiiAgentSession_EndToEndWithFumoAndOfflineModel_PersistsSessions()
     {
         var temp = Path.Combine(Path.GetTempPath(), "fufujiii-sess-test-" + Guid.NewGuid().ToString("N"));
